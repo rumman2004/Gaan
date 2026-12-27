@@ -89,9 +89,6 @@ fun FloatingNavigationToolbar(
     shuffleContentDescription: String = "",
     onMusicRecognitionClick: (() -> Unit)? = null,
     musicRecognitionContentDescription: String = "",
-    onAiHubClick: (() -> Unit)? = null,
-    aiHubIconRes: Int? = null,
-    aiHubContentDescription: String = "",
     scrollBehavior: FloatingToolbarScrollBehavior? = null,
     isSelected: (Screens) -> Boolean,
     onItemClick: (Screens, Boolean) -> Unit,
@@ -118,9 +115,6 @@ fun FloatingNavigationToolbar(
                         onShuffleClick = onShuffleClick,
                         shuffleIconRes = shuffleIconRes,
                         shuffleContentDescription = shuffleContentDescription,
-                        onAiHubClick = onAiHubClick,
-                        aiHubIconRes = aiHubIconRes,
-                        aiHubContentDescription = aiHubContentDescription,
                     )
                 },
                 modifier = Modifier.widthIn(max = 480.dp),
@@ -271,9 +265,6 @@ private fun FloatingToolbarOverflowMenuButton(
     onShuffleClick: (() -> Unit)?,
     shuffleIconRes: Int?,
     shuffleContentDescription: String,
-    onAiHubClick: (() -> Unit)?,
-    aiHubIconRes: Int?,
-    aiHubContentDescription: String,
 ) {
     var menuExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -315,35 +306,6 @@ private fun FloatingToolbarOverflowMenuButton(
                                 Icon(
                                     painter = painterResource(shuffleIconRes),
                                     contentDescription = shuffleContentDescription.ifEmpty { stringResource(R.string.shuffle) },
-                                )
-                            }
-                        }
-                    },
-                    colors = MenuDefaults.itemColors(
-                        textColor = if (pureBlack) Color.White else MaterialTheme.colorScheme.onSurface,
-                        leadingIconColor = if (pureBlack) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                    ),
-                )
-            }
-
-            if (onAiHubClick != null && aiHubIconRes != null) {
-                DropdownMenuItem(
-                    text = { Text(aiHubContentDescription) },
-                    onClick = {
-                        menuExpanded = false
-                        onAiHubClick()
-                    },
-                    leadingIcon = {
-                        Surface(
-                            modifier = Modifier.size(40.dp),
-                            shape = CircleShape,
-                            color = floatingToolbarMenuIconContainerColor(pureBlack = pureBlack),
-                            contentColor = floatingToolbarMenuIconContentColor(pureBlack = pureBlack),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    painter = painterResource(aiHubIconRes),
-                                    contentDescription = aiHubContentDescription,
                                 )
                             }
                         }
@@ -460,10 +422,15 @@ private fun FloatingNavigationToolbarItem(
             label = "iconCrossfade",
             modifier = Modifier.scale(iconScale),
         ) { isSelected ->
+            val iconTint = if (screen == Screens.Spotify) {
+                Color(0xFF1ED760).copy(alpha = if (isSelected) 1f else 0.90f)
+            } else {
+                contentColor
+            }
             Icon(
                 painter = painterResource(if (isSelected) screen.iconIdActive else screen.iconIdInactive),
                 contentDescription = stringResource(screen.titleId),
-                tint = contentColor,
+                tint = iconTint,
             )
         }
 

@@ -259,7 +259,16 @@ class MainActivity : ComponentActivity() {
     lateinit var syncUtils: SyncUtils
 
     @Inject
+    lateinit var supabaseAuthManager: iad1tya.echo.music.supabase.SupabaseAuthManager
+
+    @Inject
+    lateinit var supabaseSyncRepository: iad1tya.echo.music.supabase.SupabaseSyncRepository
+
+    @Inject
     lateinit var listenTogetherManager: iad1tya.echo.music.listentogether.ListenTogetherManager
+
+    @Inject
+    lateinit var liveSpotifyRepository: iad1tya.echo.music.spotify.LiveSpotifyRepository
     private lateinit var navController: NavHostController
     private var pendingIntent: Intent? = null
 
@@ -299,6 +308,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        supabaseSyncRepository.setAppForeground(true)
         
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -317,6 +327,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        supabaseSyncRepository.setAppForeground(false)
         unbindService(serviceConnection)
         super.onStop()
     }
@@ -369,6 +380,7 @@ class MainActivity : ComponentActivity() {
 
         
         listenTogetherManager.initialize()
+        supabaseSyncRepository.startAutoSync()
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             val locale = dataStore[AppLanguageKey]
@@ -612,11 +624,20 @@ class MainActivity : ComponentActivity() {
                 val (previousTab, setPreviousTab) = rememberSaveable { mutableStateOf("home") }
 
                 val (listenTogetherInTopBar) = rememberPreference(ListenTogetherInTopBarKey, defaultValue = true)
-                val navigationItems = remember(listenTogetherInTopBar) { 
-                    if (listenTogetherInTopBar) {
-                        Screens.MainScreens.filter { it != Screens.ListenTogether }
-                    } else {
-                        Screens.MainScreens
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        liveSpotifyRepository.restoreSession()
+                    }
+                }
+                val spotifySession by liveSpotifyRepository.session.collectAsState()
+                val isSpotifyConnected = spotifySession.isConnected && spotifySession.problem == null
+                val navigationItems = remember(listenTogetherInTopBar, isSpotifyConnected) {
+                    buildList {
+                        add(Screens.Home)
+                        add(Screens.Search)
+                        if (!listenTogetherInTopBar) add(Screens.ListenTogether)
+                        if (isSpotifyConnected) add(Screens.Spotify)
+                        add(Screens.Library)
                     }
                 }
                 val (useNewMiniPlayerDesign) = rememberPreference(UseNewMiniPlayerDesignKey, defaultValue = true)
@@ -679,7 +700,8 @@ class MainActivity : ComponentActivity() {
                         currentRoute!!.startsWith("album/") ||
                         currentRoute!!.startsWith("online_playlist/") ||
                         currentRoute!!.startsWith("local_playlist/") ||
-                        currentRoute!!.startsWith("artist/")
+                        currentRoute!!.startsWith("artist/") ||
+                        currentRoute!!.startsWith("spotify_playlist/")
                 }
 
                 val isLandscape = configuration.containerDpSize.width > configuration.containerDpSize.height
@@ -859,6 +881,19 @@ class MainActivity : ComponentActivity() {
 
                 val (lastOpenedVersionCode, setLastOpenedVersionCode) = rememberPreference(iad1tya.echo.music.constants.LastOpenedVersionCodeKey, -1)
                 var showWelcomeDialog by remember { mutableStateOf(false) }
+                val gaanSession by supabaseAuthManager.session.collectAsState()
+                var authSessionRestored by remember { mutableStateOf(false) }
+
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        supabaseAuthManager.restoreSession()
+                    }
+                    authSessionRestored = true
+                }
+
+                val requiresAccountLogin =
+                    authSessionRestored &&
+                        (gaanSession.mode == iad1tya.echo.music.supabase.GaanAuthMode.NONE || gaanSession.needsUsername)
 
                 LaunchedEffect(lastOpenedVersionCode) {
                     if (lastOpenedVersionCode < BuildConfig.VERSION_CODE) {
@@ -901,6 +936,7 @@ class MainActivity : ComponentActivity() {
                     Screens.Search.route -> stringResource(R.string.search)
                     Screens.Library.route -> stringResource(R.string.filter_library)
                     Screens.ListenTogether.route -> stringResource(R.string.together)
+                    Screens.Spotify.route -> stringResource(R.string.spotify)
                     else -> ""
                 }
 
@@ -949,7 +985,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 
-                val baseBg = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surfaceContainer
+                val baseBg = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surface
                 val appBackdrop = rememberLayerBackdrop {
                     drawRect(baseBg)
                     drawContent()
@@ -983,14 +1019,26 @@ class MainActivity : ComponentActivity() {
                                 Row {
                                     TopAppBar(
                                         title = {
-                                            Text(
-                                                text = currentTitle,
-                                                style = MaterialTheme.typography.titleLarge.copy(
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 24.sp
-                                                ),
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                if (navBackStackEntry?.destination?.route == Screens.Home.route) {
+                                                    Image(
+                                                        painter = painterResource(R.drawable.gaan_transparent_logo),
+                                                        contentDescription = "Gaan",
+                                                        modifier = Modifier.size(28.dp),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = currentTitle,
+                                                    style = MaterialTheme.typography.titleLarge.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 24.sp
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
                                         },
                                         actions = {
                                             if (showHistoryButton) {
@@ -1037,8 +1085,8 @@ class MainActivity : ComponentActivity() {
                                         },
                                         scrollBehavior = topAppBarScrollBehavior,
                                         colors = TopAppBarDefaults.topAppBarColors(
-                                            containerColor = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surfaceContainer,
-                                            scrolledContainerColor = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surfaceContainer,
+                                            containerColor = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surface,
+                                            scrolledContainerColor = if (pureBlack) Color.Black else MaterialTheme.colorScheme.surface,
                                             titleContentColor = MaterialTheme.colorScheme.onSurface,
                                             actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                             navigationIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1143,13 +1191,6 @@ class MainActivity : ComponentActivity() {
                                                 shuffleContentDescription = stringResource(R.string.shuffle),
                                                 onMusicRecognitionClick = onMusicRecognitionClick,
                                                 musicRecognitionContentDescription = stringResource(R.string.recognition),
-                                                onAiHubClick = { 
-                                                    navController.navigate("settings/ai") {
-                                                        launchSingleTop = true
-                                                    }
-                                                },
-                                                aiHubIconRes = R.drawable.sparks,
-                                                aiHubContentDescription = stringResource(R.string.ai_lyrics_translation),
                                                 isSelected = { screen ->
                                                     currentRoute == screen.route || currentRoute?.startsWith("${screen.route}/") == true
                                                 },
@@ -1414,6 +1455,29 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    if (requiresAccountLogin && !showWelcomeDialog) {
+                        Dialog(
+                            onDismissRequest = {},
+                            properties = DialogProperties(
+                                usePlatformDefaultWidth = false,
+                                dismissOnBackPress = false,
+                                dismissOnClickOutside = false,
+                            ),
+                        ) {
+                            iad1tya.echo.music.ui.screens.GaanAccountScreen(
+                                navController = navController,
+                                isOnboardingModal = true,
+                                onOnboardingComplete = {
+                                    coroutineScope.launch {
+                                        supabaseAuthManager.markOnboardingSeen()
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    iad1tya.echo.music.ui.component.GaanStartupIntro()
+
                 }
             }
         }
@@ -1436,6 +1500,13 @@ class MainActivity : ComponentActivity() {
         intent.data = null
         intent.removeExtra(Intent.EXTRA_TEXT)
         val coroutineScope = lifecycle.coroutineScope
+
+        if (uri.scheme == "gaan" && uri.host == "oauth" && uri.path.orEmpty().startsWith("/callback")) {
+            coroutineScope.launch {
+                supabaseAuthManager.handleOAuthCallback(uri)
+            }
+            return
+        }
 
         val listenCode = uri.getQueryParameter("code")
             ?: uri.getQueryParameter("room")

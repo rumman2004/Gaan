@@ -7,3 +7,5 @@
 # sdk.dir=C\:\\Users\\username\\AppData\\Local\\Android\\sdk
 
 sdk.dir=YOUR_ANDROID_SDK_PATH
+GAAN_SUPABASE_URL=https://hbzwisaftgjkcnnknhou.supabase.co
+GAAN_SUPABASE_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY

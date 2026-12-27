@@ -91,7 +91,7 @@ highlightKey: String? = null) {
                 windowInsets = TopAppBarDefaults.windowInsets,
                 colors = TopAppBarDefaults.largeTopAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface,
                 ),
                 scrollBehavior = scrollBehavior,
             )
@@ -114,6 +114,16 @@ highlightKey: String? = null) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item { AboutAppCard() }
+            item {
+                AboutSectionCard(title = "Official") {
+                    AboutActionRow(
+                        icon = painterResource(R.drawable.website),
+                        title = "Website",
+                        subtitle = "https://gaan.website",
+                        onClick = { uriHandler.openUri("https://gaan.website") }
+                    )
+                }
+            }
             item {
                 AboutSectionCard(title = "Developer") {
                     AboutActionRow(
@@ -199,7 +209,7 @@ private fun AboutAppCard() {
 
             Box(
                 modifier = Modifier
-                    .size(100.dp)
+                    .size(84.dp)
                     .graphicsLayer {
                         rotationY = rotation
                         scaleX = scale
@@ -219,7 +229,7 @@ private fun AboutAppCard() {
                     Image(
                         painter = painterResource(R.drawable.gaan_transparent_logo),
                         contentDescription = null,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.size(56.dp)
                     )
                 } else {
                     coil3.compose.AsyncImage(

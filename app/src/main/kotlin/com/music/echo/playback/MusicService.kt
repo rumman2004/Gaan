@@ -1476,6 +1476,8 @@ class MusicService :
             ?: if (isOfflinePlayback) -1 else (playbackData?.videoDetails ?: YTPlayerUtils.playerResponseForMetadata(mediaId)
                 .getOrNull()?.videoDetails)?.lengthSeconds?.toInt()
             ?: -1
+        val pauseHistory = dataStore.get(PauseListenHistoryKey, false)
+        val recentEvent = if (!pauseHistory) database.events().first().firstOrNull() else null
         database.query {
             if (song == null) insert(mediaMetadata.copy(duration = duration))
             else {
@@ -1489,6 +1491,23 @@ class MusicService :
                 }
                 if (updatedSong != song.song) {
                     update(updatedSong)
+                }
+            }
+            if (!pauseHistory) {
+                val isDuplicateRecent = recentEvent != null &&
+                    recentEvent.event.songId == mediaId &&
+                    java.time.Duration.between(recentEvent.event.timestamp, LocalDateTime.now()).seconds < 60
+                if (!isDuplicateRecent) {
+                    try {
+                        insert(
+                            Event(
+                                songId = mediaId,
+                                timestamp = LocalDateTime.now(),
+                                playTime = (duration.takeIf { it > 0 } ?: 30) * 1000L,
+                            )
+                        )
+                    } catch (_: SQLException) {
+                    }
                 }
             }
         }

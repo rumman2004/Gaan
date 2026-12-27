@@ -376,9 +376,14 @@ fun LibraryMixScreen(
                                 icon = R.drawable.snippet_folder,
                                 iconTint = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
                                 onClick = { navController.navigate("local_songs") },
-                                modifier = Modifier
-                                    .fillMaxWidth(0.5f)
-                                    .padding(end = 4.dp)
+                                modifier = itemModifier
+                            )
+                            AutoPlaylistButton(
+                                title = "Spotify",
+                                icon = R.drawable.ic_spotify,
+                                iconTint = Color(0xFF1DB954),
+                                onClick = { navController.navigate("spotify_hub") },
+                                modifier = itemModifier
                             )
                         }
                     }
@@ -627,9 +632,14 @@ fun LibraryMixScreen(
                                 icon = R.drawable.snippet_folder,
                                 iconTint = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
                                 onClick = { navController.navigate("local_songs") },
-                                modifier = Modifier
-                                    .fillMaxWidth(0.5f)
-                                    .padding(end = 4.dp)
+                                modifier = itemModifier
+                            )
+                            AutoPlaylistButton(
+                                title = "Spotify",
+                                icon = R.drawable.ic_spotify,
+                                iconTint = Color(0xFF1DB954),
+                                onClick = { navController.navigate("spotify_hub") },
+                                modifier = itemModifier
                             )
                         }
                     }

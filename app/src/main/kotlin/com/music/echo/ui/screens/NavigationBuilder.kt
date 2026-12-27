@@ -54,7 +54,6 @@ import iad1tya.echo.music.ui.screens.settings.SettingsScreen
 import iad1tya.echo.music.ui.screens.settings.AccountSettingsScreen
 import iad1tya.echo.music.ui.screens.settings.StorageSettings
 import iad1tya.echo.music.ui.screens.settings.ThemeScreen
-import iad1tya.echo.music.ui.screens.settings.AiSettings
 
 import iad1tya.echo.music.ui.screens.settings.integrations.ListenTogetherSettings
 import iad1tya.echo.music.ui.screens.recognition.RecognitionScreen
@@ -387,14 +386,6 @@ fun NavGraphBuilder.navigationBuilder(
     }
 
     composable(
-        route = "settings/ai?highlightKey={highlightKey}",
-        arguments = listOf(navArgument("highlightKey") { type = NavType.StringType; nullable = true })
-    ) { backStackEntry ->
-        AiSettings(navController, scrollBehavior, highlightKey = backStackEntry.arguments?.getString("highlightKey"))
-    }
-    
-
-    composable(
         route = "settings/player?highlightKey={highlightKey}",
         arguments = listOf(navArgument("highlightKey") { type = NavType.StringType; nullable = true })
     ) { backStackEntry ->
@@ -455,6 +446,17 @@ fun NavGraphBuilder.navigationBuilder(
         SpotifyImportScreen(navController)
     }
 
+    composable("spotify_hub") {
+        iad1tya.echo.music.ui.screens.spotify.SpotifyHubScreen(navController)
+    }
+
+    composable(
+        route = "spotify_playlist/{playlistId}",
+        arguments = listOf(navArgument("playlistId") { type = NavType.StringType }),
+    ) {
+        iad1tya.echo.music.ui.screens.spotify.SpotifyPlaylistScreen(navController)
+    }
+
     composable(route = "settings/integrations/listen_together") {
         ListenTogetherSettings(navController, scrollBehavior)
     }
@@ -472,6 +474,10 @@ fun NavGraphBuilder.navigationBuilder(
 
     composable("login") {
         LoginScreen(navController)
+    }
+
+    composable("gaan_account") {
+        GaanAccountScreen(navController)
     }
 
     dialog("equalizer") {

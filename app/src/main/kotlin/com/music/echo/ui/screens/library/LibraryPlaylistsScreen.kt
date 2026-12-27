@@ -326,12 +326,24 @@ fun LibraryPlaylistsScreen(
                                     icon = R.drawable.trending_up,
                                     iconTint = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
                                     onClick = { navController.navigate("top_playlist/$topSize") },
-                                    modifier = Modifier
-                                        .fillMaxWidth(0.5f)
-                                        .padding(end = 4.dp)
+                                    modifier = itemModifier
                                 )
                             }
+                            AutoPlaylistButton(
+                                title = "Spotify",
+                                icon = R.drawable.ic_spotify,
+                                iconTint = Color(0xFF1DB954),
+                                onClick = { navController.navigate("spotify_hub") },
+                                modifier = itemModifier
+                            )
                         }
+                    }
+
+                    item(
+                        key = "spotify_live_section",
+                        contentType = CONTENT_TYPE_HEADER,
+                    ) {
+                        iad1tya.echo.music.ui.screens.spotify.SpotifyLibrarySection(navController)
                     }
 
                     item(
@@ -451,12 +463,25 @@ fun LibraryPlaylistsScreen(
                                     icon = R.drawable.trending_up,
                                     iconTint = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
                                     onClick = { navController.navigate("top_playlist/$topSize") },
-                                    modifier = Modifier
-                                        .fillMaxWidth(0.5f)
-                                        .padding(end = 4.dp)
+                                    modifier = itemModifier
                                 )
                             }
+                            AutoPlaylistButton(
+                                title = "Spotify",
+                                icon = R.drawable.ic_spotify,
+                                iconTint = Color(0xFF1DB954),
+                                onClick = { navController.navigate("spotify_hub") },
+                                modifier = itemModifier
+                            )
                         }
+                    }
+
+                    item(
+                        key = "spotify_live_section",
+                        span = { GridItemSpan(maxLineSpan) },
+                        contentType = CONTENT_TYPE_HEADER,
+                    ) {
+                        iad1tya.echo.music.ui.screens.spotify.SpotifyLibrarySection(navController)
                     }
 
                     item(

@@ -35,6 +35,13 @@ sealed class Screens(
         route = "listen_together"
     )
 
+    object Spotify : Screens(
+        titleId = R.string.spotify,
+        iconIdInactive = R.drawable.ic_spotify_waves,
+        iconIdActive = R.drawable.ic_spotify_waves,
+        route = "spotify_hub"
+    )
+
     object Library : Screens(
         titleId = R.string.filter_library,
         iconIdInactive = R.drawable.library_music_outlined,

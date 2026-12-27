@@ -72,6 +72,9 @@ fun AccountSettingsScreen(
 
     val homeViewModel: HomeViewModel = hiltViewModel()
     val accountSettingsViewModel: AccountSettingsViewModel = hiltViewModel()
+    val gaanAccountViewModel: iad1tya.echo.music.viewmodels.GaanAccountViewModel = hiltViewModel()
+    val gaanSession by gaanAccountViewModel.session.collectAsState()
+    val gaanSyncStatus by gaanAccountViewModel.syncStatus.collectAsState()
     val accountName by homeViewModel.accountName.collectAsState()
     val accountImageUrl by homeViewModel.accountImageUrl.collectAsState()
 
@@ -109,8 +112,51 @@ fun AccountSettingsScreen(
                 .padding(horizontal = 16.dp)
         ) {
             
+            Material3SettingsGroup(
+                scrollState = scrollState,
+                title = "GAAN Cloud Account",
+                items = listOf(
+                    Material3SettingsItem(
+                        icon = painterResource(R.drawable.account),
+                        title = {
+                            Text(
+                                text = when {
+                                    gaanSession.isSignedInAccount -> gaanSession.effectiveName
+                                    gaanSession.isGuest -> "${gaanSession.effectiveName} (Guest)"
+                                    else -> "Sign in to GAAN Cloud"
+                                },
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                            )
+                        },
+                        description = {
+                            Text(
+                                when {
+                                    gaanSession.isSignedInAccount -> {
+                                        val handle = gaanSession.username?.let { "@$it · " }.orEmpty()
+                                        val syncMsg = if (gaanSyncStatus.state == iad1tya.echo.music.supabase.CloudSyncState.SYNCING) {
+                                            "Syncing..."
+                                        } else if (gaanSyncStatus.lastSyncAt > 0L) {
+                                            "Cloud sync active (${gaanSyncStatus.syncedLikedCount} liked, ${gaanSyncStatus.syncedPlaylistCount} playlists)"
+                                        } else {
+                                            "Cloud sync enabled"
+                                        }
+                                        "$handle$syncMsg"
+                                    }
+                                    gaanSession.isGuest -> "Guest mode (local only). Tap to sign in & back up likes, history, and playlists."
+                                    else -> "Sync liked songs, history, and playlists across reinstalls with Google, Email, or Guest."
+                                }
+                            )
+                        },
+                        onClick = { navController.navigate("gaan_account") },
+                    )
+                ),
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
             Material3SettingsGroup(scrollState = scrollState, 
-                title = stringResource(R.string.settings),
+                title = "YouTube Music (Optional)",
                 items = listOf(
                     Material3SettingsItem(
                         icon = if (isLoggedIn && !accountImageUrl.isNullOrBlank()) null else painterResource(R.drawable.login),
@@ -128,12 +174,17 @@ fun AccountSettingsScreen(
                                     Spacer(modifier = Modifier.width(12.dp))
                                 }
                                 Text(
-                                    text = if (isLoggedIn) accountName else stringResource(R.string.login),
+                                    text = if (isLoggedIn) accountName else "Connect YouTube Music",
                                     color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold)
                                 )
                             }
                         },
+                        description = if (!isLoggedIn) {
+                            {
+                                Text("Optional — only needed for private YT Music playlists & feed sync. Streaming works without it.")
+                            }
+                        } else null,
                         trailingContent = if (isLoggedIn) ({
                             OutlinedButton(
 

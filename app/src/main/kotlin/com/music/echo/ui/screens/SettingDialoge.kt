@@ -57,6 +57,10 @@ fun SettingDialoge(
     val (accountEmail, _) = rememberPreference(AccountEmailKey, "")
     val accountName by homeViewModel.accountName.collectAsState()
     val accountImageUrl by homeViewModel.accountImageUrl.collectAsState()
+    val spotifySession by homeViewModel.spotifySession.collectAsState()
+    val isSpotifyConnected = spotifySession.isConnected && spotifySession.problem == null
+    val gaanAccountViewModel: iad1tya.echo.music.viewmodels.GaanAccountViewModel = androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel()
+    val gaanSession by gaanAccountViewModel.session.collectAsState()
 
     val (useLoginForBrowse, onUseLoginForBrowseChange) = rememberPreference(UseLoginForBrowse, true)
     val (ytmSync, onYtmSyncChange) = rememberPreference(YtmSyncKey, true)
@@ -119,42 +123,87 @@ fun SettingDialoge(
                     items = buildList {
                         add(
                             Material3SettingsItem(
-                                title = { Text(if (isLoggedIn) accountName else "Anonymous") },
-                                description = { Text(if (isLoggedIn) accountEmail.ifEmpty { "Logged In" } else "Not Logged In") },
+                                title = {
+                                    Text(
+                                        when {
+                                            gaanSession.isSignedInAccount -> gaanSession.effectiveName
+                                            gaanSession.isGuest -> "${gaanSession.effectiveName} (Guest)"
+                                            else -> "GAAN Cloud Account"
+                                        }
+                                    )
+                                },
+                                description = {
+                                    Text(
+                                        when {
+                                            gaanSession.isSignedInAccount -> gaanSession.username?.let { "@$it · Cloud Synced" } ?: "Cloud Synced"
+                                            gaanSession.isGuest -> "Guest · Tap to sync library"
+                                            else -> "Sign in with Google, Email, or Guest"
+                                        }
+                                    )
+                                },
                                 icon = painterResource(R.drawable.account),
-                                trailingContent = if (isLoggedIn && !accountImageUrl.isNullOrBlank()) {
-                                    {
-                                        AsyncImage(
-                                            model = accountImageUrl,
-                                            contentDescription = "Profile Photo",
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                        )
-                                    }
-                                } else null,
-                                onClick = { if (isLoggedIn) onNavigate("settings/account") else onNavigate("login") }
+                                onClick = {
+                                    onDismissRequest()
+                                    onNavigate("gaan_account")
+                                }
                             )
                         )
                         add(
                             Material3SettingsItem(
-                                title = { Text(androidx.compose.ui.res.stringResource(R.string.ai_lyrics_translation)) },
-                                customIcon = {
+                                title = {
                                     Text(
-                                        text = "Ai",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
+                                        if (isSpotifyConnected) {
+                                            spotifySession.accountName.ifBlank { "Spotify Connected" }
+                                        } else {
+                                            "Spotify"
+                                        }
+                                    )
+                                },
+                                description = {
+                                    Text(
+                                        if (isSpotifyConnected) {
+                                            "Connected · Tap to open Spotify Hub"
+                                        } else {
+                                            "Connect Spotify to stream playlists live"
+                                        }
+                                    )
+                                },
+                                customIcon = {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_spotify_waves),
+                                        contentDescription = null,
+                                        tint = androidx.compose.ui.graphics.Color.Unspecified,
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 },
                                 onClick = {
                                     onDismissRequest()
-                                    onNavigate("settings/ai")
+                                    onNavigate("spotify_hub")
                                 }
                             )
                         )
-
+                        if (isLoggedIn) {
+                            add(
+                                Material3SettingsItem(
+                                    title = { Text(accountName) },
+                                    description = { Text(accountEmail.ifEmpty { "YouTube Music · Connected" }) },
+                                    icon = painterResource(R.drawable.account),
+                                    trailingContent = if (!accountImageUrl.isNullOrBlank()) {
+                                        {
+                                            AsyncImage(
+                                                model = accountImageUrl,
+                                                contentDescription = "Profile Photo",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(CircleShape)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = { onNavigate("settings/account") }
+                                )
+                            )
+                        }
                     }
                 )
 

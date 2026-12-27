@@ -1,0 +1,1426 @@
+package iad1tya.echo.music.supabase
+
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.room.InvalidationTracker
+import dagger.hilt.android.qualifiers.ApplicationContext
+import iad1tya.echo.music.constants.SongSortDescendingKey
+import iad1tya.echo.music.constants.SortOrderArrowFixedV1Key
+import iad1tya.echo.music.constants.SupabaseLastSyncAtKey
+import iad1tya.echo.music.constants.SupabaseSyncMetaJsonKey
+import iad1tya.echo.music.db.InternalDatabase
+import iad1tya.echo.music.db.MusicDatabase
+import iad1tya.echo.music.db.entities.Event
+import iad1tya.echo.music.db.entities.PlaylistEntity
+import iad1tya.echo.music.db.entities.PlaylistSongMap
+import iad1tya.echo.music.db.entities.Song
+import iad1tya.echo.music.models.MediaMetadata
+import iad1tya.echo.music.utils.dataStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import timber.log.Timber
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.roundToInt
+
+@OptIn(FlowPreview::class)
+@Singleton
+class SupabaseSyncRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val database: MusicDatabase,
+    private val internalDatabase: InternalDatabase,
+    private val authManager: SupabaseAuthManager,
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncMutex = Mutex()
+    private val applyingRemote = AtomicBoolean(false)
+    @Volatile
+    private var lastRemoteApplyEndMs = 0L
+    @Volatile
+    private var localDirty = false
+    @Volatile
+    private var isForeground = false
+    @Volatile
+    private var lastPollAttemptMs = 0L
+    @Volatile
+    private var lastRemoteLibraryUpdatedAt: String? = null
+    @Volatile
+    private var lastRemoteReplayUpdatedAt: String? = null
+
+    private var observerStarted = false
+    private var observerJob: Job? = null
+    private var livePollJob: Job? = null
+
+    private val localMutationSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+
+    private val _syncStatus = MutableStateFlow(CloudSyncStatus())
+    val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
+
+    private val _cloudHistory = MutableStateFlow<List<SyncedTrackRecord>>(emptyList())
+    val cloudHistory: StateFlow<List<SyncedTrackRecord>> = _cloudHistory.asStateFlow()
+
+    private val _cloudLiked = MutableStateFlow<List<SyncedTrackRecord>>(emptyList())
+    val cloudLiked: StateFlow<List<SyncedTrackRecord>> = _cloudLiked.asStateFlow()
+
+    private val _cloudReplayTracks = MutableStateFlow<List<ReplayTrackRecord>>(emptyList())
+    val cloudReplayTracks: StateFlow<List<ReplayTrackRecord>> = _cloudReplayTracks.asStateFlow()
+
+    private val _cloudReplayBuckets = MutableStateFlow<List<ReplayBucket>>(emptyList())
+    val cloudReplayBuckets: StateFlow<List<ReplayBucket>> = _cloudReplayBuckets.asStateFlow()
+
+    fun startAutoSync() {
+        if (observerStarted) return
+        observerStarted = true
+
+        // React to ANY Room change across song (likes), playlist, playlist_song_map (tracks inside playlists), and event (history)
+        internalDatabase.invalidationTracker.addObserver(
+            object : InvalidationTracker.Observer(arrayOf("song", "playlist", "playlist_song_map", "event")) {
+                override fun onInvalidated(tables: Set<String>) {
+                    if (applyingRemote.get()) return
+                    if (System.currentTimeMillis() - lastRemoteApplyEndMs < ECHO_GUARD_MS) return
+                    if (!authManager.session.value.isSignedInAccount) return
+                    localDirty = true
+                    localMutationSignal.tryEmit(Unit)
+                }
+            }
+        )
+
+        scope.launch {
+            val prefs = context.dataStore.data.first()
+            if (prefs[SortOrderArrowFixedV1Key] != true) {
+                context.dataStore.edit {
+                    it[SongSortDescendingKey] = true
+                    it[SortOrderArrowFixedV1Key] = true
+                }
+            }
+            val lastAt = prefs[SupabaseLastSyncAtKey] ?: 0L
+            _syncStatus.value = _syncStatus.value.copy(lastSyncAt = lastAt)
+
+            val session = authManager.restoreSession()
+            if (session.isSignedInAccount) {
+                syncNow(isNewAccount = false, force = true)
+            }
+        }
+
+        observerJob?.cancel()
+        observerJob = scope.launch {
+            localMutationSignal
+                .debounce(PUSH_DEBOUNCE_MS)
+                .collectLatest {
+                    if (!authManager.session.value.isSignedInAccount) return@collectLatest
+                    syncNow(isNewAccount = false, force = true)
+                }
+        }
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        isForeground = foreground
+        if (!observerStarted) startAutoSync()
+        if (foreground) {
+            scope.launch {
+                if (authManager.session.value.isSignedInAccount) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastPollAttemptMs >= RESUME_SYNC_MIN_GAP_MS) {
+                        lastPollAttemptMs = now
+                        syncNow(isNewAccount = false, force = false)
+                    }
+                }
+            }
+            startForegroundPolling()
+        } else {
+            livePollJob?.cancel()
+            livePollJob = null
+        }
+    }
+
+    private fun startForegroundPolling() {
+        livePollJob?.cancel()
+        livePollJob = scope.launch {
+            while (isActive && isForeground) {
+                delay(LIVE_SYNC_POLL_MS)
+                if (!isForeground) break
+                if (authManager.session.value.isSignedInAccount) {
+                    lastPollAttemptMs = System.currentTimeMillis()
+                    syncNow(isNewAccount = false, force = false)
+                }
+            }
+        }
+    }
+
+    suspend fun onSignedIn(session: GaanSessionInfo) {
+        if (!session.isSignedInAccount) return
+        lastRemoteLibraryUpdatedAt = null
+        lastRemoteReplayUpdatedAt = null
+        syncNow(isNewAccount = session.isNewAccount, force = true)
+    }
+
+    suspend fun syncNow(
+        isNewAccount: Boolean = false,
+        force: Boolean = false,
+    ): Result<CloudSyncStatus> =
+        scope.async {
+            syncMutex.withLock {
+                val session = authManager.session.value
+                val userId = session.userId
+                if (!session.isSignedInAccount || userId.isNullOrBlank()) {
+                    return@withLock Result.failure(IllegalStateException("Sign in with a GAAN account to sync."))
+                }
+
+                _syncStatus.value = _syncStatus.value.copy(state = CloudSyncState.SYNCING, lastError = null)
+
+                try {
+                    val nowMs = System.currentTimeMillis()
+                    val prevSnapshot = loadSnapshot()
+                    val isSameUser = prevSnapshot.lastUserId == userId
+                    val isFirstLinkOrMigration = prevSnapshot.lastUserId == null || isNewAccount
+                    val dirtyBeforePull = localDirty
+
+                    // Fetch remote library & listening-history (Replay) rows from Supabase `user_data`
+                    val remoteRow = authManager.getUserDataRow(userId, STORE_LIBRARY)
+                    val remoteReplayRow = runCatching {
+                        authManager.getUserDataRow(userId, STORE_LISTENING_HISTORY)
+                    }.getOrNull()
+
+                    val remoteLibUpdated = remoteRow?.updated_at
+                    val remoteReplayUpdated = remoteReplayRow?.updated_at
+
+                    // Fast no-op exit on background polls when neither side changed
+                    if (!force &&
+                        !dirtyBeforePull &&
+                        isSameUser &&
+                        remoteLibUpdated != null &&
+                        timestampsMatch(remoteLibUpdated, lastRemoteLibraryUpdatedAt) &&
+                        timestampsMatch(remoteReplayUpdated, lastRemoteReplayUpdatedAt) &&
+                        (_cloudLiked.value.isNotEmpty() || _cloudHistory.value.isNotEmpty() || prevSnapshot.playlistIds.isNotEmpty())
+                    ) {
+                        val idleStatus = _syncStatus.value.copy(state = CloudSyncState.IDLE, lastError = null)
+                        _syncStatus.value = idleStatus
+                        return@withLock Result.success(idleStatus)
+                    }
+
+                    // Read current local state from Room (all user playlists including unbookmarked old local ones)
+                    val localData = readLocalSyncableState(nowMs)
+
+                    // Only record deletions if we're continuing the SAME account on v2+ canonical key snapshots
+                    val isLegacySnapshotUpgrade = isSameUser && prevSnapshot.snapshotVersion < 2
+                    val deletions = when {
+                        isSameUser && !isLegacySnapshotUpgrade -> computeUpdatedDeletions(prevSnapshot, localData, nowMs)
+                        isFirstLinkOrMigration || isLegacySnapshotUpgrade -> seedAdditionsOnly(localData, nowMs)
+                        else -> DeletionSyncState(schema = 1, clock = nowMs)
+                    }
+
+                    val remoteEnvelope = remoteRow?.payload
+                    val remoteState = remoteEnvelope?.get("state")?.let { it as? JsonObject }
+
+                    val merged = mergeStates(
+                        local = localData,
+                        localDeletions = deletions,
+                        remoteState = remoteState,
+                        allowLocalMigrate = isSameUser || isFirstLinkOrMigration,
+                        nowMs = nowMs,
+                    )
+
+                    val remoteReplayState = remoteReplayRow?.payload?.get("state") as? JsonObject
+                    val remoteBuckets = parseReplayBuckets(remoteReplayState)
+                    val mergedReplay = mergeReplayBuckets(remoteBuckets, localData.history)
+                    val aggregatedReplay = aggregateReplayTracks(mergedReplay)
+
+                    _cloudLiked.value = merged.liked
+                    _cloudReplayTracks.value = aggregatedReplay
+                    _cloudReplayBuckets.value = parseTypedReplayBuckets(mergedReplay)
+
+                    val seenCloudHistory = HashSet<String>()
+                    val combinedCloudHistory = ArrayList<SyncedTrackRecord>()
+                    for (t in merged.history) {
+                        if (seenCloudHistory.add(t.id)) combinedCloudHistory += t
+                    }
+                    for (r in aggregatedReplay) {
+                        if (seenCloudHistory.add(r.id)) {
+                            combinedCloudHistory += SyncedTrackRecord(
+                                id = r.id,
+                                title = r.title,
+                                artist = r.artist,
+                                thumb = r.thumb,
+                                duration = 0,
+                                addedAt = r.lastAt,
+                            )
+                        }
+                    }
+                    _cloudHistory.value = combinedCloudHistory
+
+                    // Apply remote-merged records into Room without triggering echo sync
+                    var roomMutated = false
+                    applyingRemote.set(true)
+                    try {
+                        roomMutated = applyMergedStateToRoom(merged, localData, aggregatedReplay, nowMs)
+                    } finally {
+                        if (roomMutated) {
+                            lastRemoteApplyEndMs = System.currentTimeMillis()
+                        }
+                        applyingRemote.set(false)
+                    }
+
+                    // Push merged library & listening-history back to Supabase only when data actually differs, local changed, or cloud deletionSync lacks schema=1
+                    val remoteDeletionSchemaOk = (remoteState?.get("deletionSync") as? JsonObject)
+                        ?.get("schema")?.jsonPrimitive?.intOrNull == 1
+                    val shouldPushLibrary =
+                        dirtyBeforePull ||
+                            remoteRow == null ||
+                            isFirstLinkOrMigration ||
+                            !remoteDeletionSchemaOk ||
+                            libraryDiffersFromRemote(remoteState, merged)
+                    var nextLibUpdatedAt = remoteLibUpdated
+                    if (shouldPushLibrary) {
+                        val payloadToPush = buildCloudEnvelope(merged)
+                        val iso = Instant.ofEpochMilli(nowMs).toString()
+                        nextLibUpdatedAt = authManager.upsertUserDataRow(
+                            userId = userId,
+                            storeName = STORE_LIBRARY,
+                            payload = payloadToPush,
+                            updatedAtIso = iso,
+                        )
+                    }
+
+                    val shouldPushReplay =
+                        dirtyBeforePull ||
+                            remoteReplayRow == null ||
+                            replayDiffersFromRemote(remoteBuckets, mergedReplay)
+                    var nextReplayUpdatedAt = remoteReplayUpdated
+                    if (shouldPushReplay) {
+                        try {
+                            val replayEnvelope = buildReplayEnvelope(mergedReplay, remoteReplayState)
+                            val iso = Instant.ofEpochMilli(nowMs).toString()
+                            nextReplayUpdatedAt = authManager.upsertUserDataRow(
+                                userId = userId,
+                                storeName = STORE_LISTENING_HISTORY,
+                                payload = replayEnvelope,
+                                updatedAtIso = iso,
+                            )
+                        } catch (err: Throwable) {
+                            if (err is CancellationException) throw err
+                            Timber.tag("SupabaseSync").w(err, "listening-history sync failed")
+                        }
+                    }
+
+                    localDirty = false
+                    lastRemoteLibraryUpdatedAt = nextLibUpdatedAt
+                    lastRemoteReplayUpdatedAt = nextReplayUpdatedAt
+
+                    val updatedSnapshot = LocalSyncSnapshot(
+                        snapshotVersion = 2,
+                        lastUserId = userId,
+                        likedIds = merged.liked.map { it.id }.toSet(),
+                        historyIds = merged.history.map { it.id }.toSet(),
+                        playlistIds = merged.playlists.map { it.id }.toSet(),
+                        playlistTrackIds = merged.playlists.associate { p -> p.id to p.tracks.map { it.id }.toSet() },
+                        deletionSync = merged.deletionSync,
+                    )
+                    saveSnapshot(updatedSnapshot)
+
+                    context.dataStore.edit { it[SupabaseLastSyncAtKey] = nowMs }
+                    val status = CloudSyncStatus(
+                        state = CloudSyncState.IDLE,
+                        lastSyncAt = nowMs,
+                        lastError = null,
+                        syncedLikedCount = merged.liked.size,
+                        syncedHistoryCount = combinedCloudHistory.size,
+                        syncedPlaylistCount = merged.playlists.size,
+                    )
+                    _syncStatus.value = status
+                    if (shouldPushLibrary || shouldPushReplay || force) {
+                        Timber.tag("SupabaseSync").d(
+                            "Sync OK (pushed lib=%s replay=%s): liked=%d history=%d playlists=%d replay=%d",
+                            shouldPushLibrary,
+                            shouldPushReplay,
+                            merged.liked.size,
+                            combinedCloudHistory.size,
+                            merged.playlists.size,
+                            aggregatedReplay.size,
+                        )
+                    }
+                    Result.success(status)
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    Timber.tag("SupabaseSync").w(err, "Cloud sync failed")
+                    _syncStatus.value = _syncStatus.value.copy(
+                        state = CloudSyncState.ERROR,
+                        lastError = err.message ?: "Cloud sync failed",
+                    )
+                    Result.failure(err)
+                }
+            }
+        }.await()
+
+    private data class LocalLibraryState(
+        val liked: List<SyncedTrackRecord>,
+        val history: List<SyncedTrackRecord>,
+        val playlists: List<SyncedPlaylistRecord>,
+    )
+
+    private data class MergedLibraryState(
+        val liked: List<SyncedTrackRecord>,
+        val history: List<SyncedTrackRecord>,
+        val playlists: List<SyncedPlaylistRecord>,
+        val deletionSync: DeletionSyncState,
+        val preservedExtraFields: Map<String, JsonElement>,
+    )
+
+    private suspend fun readLocalSyncableState(nowMs: Long): LocalLibraryState {
+        // Order newest-liked first so Supabase `liked[0]` matches Gaan iOS / Desktop convention
+        val rawLiked = database.likedSongsByCreateDateAsc().first()
+            .asReversed()
+            .filter { !it.song.isLocal && !it.song.id.startsWith("local:") }
+        val likedSongs = rawLiked.mapIndexed { idx, song ->
+            val rawMs = song.song.likedDate?.toEpochMillis() ?: 0L
+            val normalizedMs = normalizeEpochMillis(rawMs, nowMs, fallback = nowMs - idx.toLong())
+            song.toSyncedTrack(addedAt = normalizedMs)
+        }
+
+        val events = database.events().first()
+        val seenHistory = HashSet<String>()
+        val historyTracks = ArrayList<SyncedTrackRecord>()
+        for (ev in events) {
+            val song = ev.song
+            if (song.song.isLocal || song.song.id.startsWith("local:")) continue
+            if (!seenHistory.add(song.id)) continue
+            historyTracks += song.toSyncedTrack(addedAt = ev.event.timestamp.toEpochMillis())
+            if (historyTracks.size >= MAX_HISTORY_SYNC) break
+        }
+
+        val allPlaylists = database.allPlaylistsIncludingUnbookmarked().first()
+        val syncablePlaylists = ArrayList<SyncedPlaylistRecord>()
+        for (pl in allPlaylists) {
+            val entity = pl.playlist
+            if (!isPlaylistSyncable(entity)) continue
+            val tracks = database.playlistSongs(entity.id).first()
+                .map { it.song }
+                .filter { !it.song.isLocal && !it.song.id.startsWith("local:") }
+                .map { it.toSyncedTrack(addedAt = entity.lastUpdateTime?.toEpochMillis() ?: nowMs) }
+                .take(MAX_PLAYLIST_SONGS_SYNC)
+
+            // Skip playlists that contain ONLY local-device audio files
+            if (pl.songCount > 0 && tracks.isEmpty()) continue
+
+            syncablePlaylists += SyncedPlaylistRecord(
+                id = entity.id,
+                name = entity.name,
+                browseId = entity.browseId,
+                thumb = sanitizeHttpsUrl(entity.thumbnailUrl.orEmpty()),
+                createdAt = entity.createdAt?.toEpochMillis()?.takeIf { it > 0L } ?: nowMs,
+                orderedAt = entity.lastUpdateTime?.toEpochMillis()?.takeIf { it > 0L } ?: nowMs,
+                tracks = tracks,
+            )
+        }
+
+        return LocalLibraryState(
+            liked = likedSongs,
+            history = historyTracks,
+            playlists = syncablePlaylists,
+        )
+    }
+
+    private fun isPlaylistSyncable(entity: PlaylistEntity): Boolean {
+        if (entity.id.startsWith("SPOTIFY_")) return false
+        if (entity.id == PlaylistEntity.LIKED_PLAYLIST_ID || entity.id == PlaylistEntity.DOWNLOADED_PLAYLIST_ID) return false
+        if (entity.name == "Recommended by AI" || entity.id.startsWith("LP_AI")) return false
+        if (entity.isLocal) return false
+        return true
+    }
+
+    private fun deletionKey(group: String, id: String, parent: String? = null): String =
+        if (group == "tracks") {
+            json.encodeToString(listOf("tracks", parent.orEmpty(), id))
+        } else {
+            json.encodeToString(listOf(group, id))
+        }
+
+    private fun seedAdditionsOnly(
+        local: LocalLibraryState,
+        nowMs: Long,
+    ): DeletionSyncState {
+        val adds = mutableMapOf<String, Long>()
+        local.liked.forEach { t ->
+            adds[deletionKey("liked", t.id)] = if (t.addedAt > 0L) minOf(t.addedAt, nowMs) else nowMs
+        }
+        local.history.forEach { t ->
+            adds[deletionKey("history", t.id)] = if (t.addedAt > 0L) minOf(t.addedAt, nowMs) else nowMs
+        }
+        local.playlists.forEach { pl ->
+            adds[deletionKey("playlists", pl.id)] = if (pl.createdAt > 0L) minOf(pl.createdAt, nowMs) else nowMs
+            pl.tracks.forEach { t ->
+                adds[deletionKey("tracks", t.id, pl.id)] = if (t.addedAt > 0L) minOf(t.addedAt, nowMs) else nowMs
+            }
+        }
+        return DeletionSyncState(schema = 1, clock = nowMs, floor = 0L, adds = adds)
+    }
+
+    private fun computeUpdatedDeletions(
+        prev: LocalSyncSnapshot,
+        local: LocalLibraryState,
+        nowMs: Long,
+    ): DeletionSyncState {
+        val adds = prev.deletionSync.adds.toMutableMap()
+        val deletes = prev.deletionSync.deletes.toMutableMap()
+        val edits = prev.deletionSync.edits.toMutableMap()
+        val clears = prev.deletionSync.clears.toMutableMap()
+        val at = maxOf(nowMs, prev.deletionSync.clock + 1L)
+
+        val curLiked = local.liked.map { it.id }.toSet()
+        for (t in local.liked) {
+            val k = deletionKey("liked", t.id)
+            if (t.id !in prev.likedIds) {
+                adds[k] = at
+            } else {
+                adds.putIfAbsent(k, if (t.addedAt > 0L) minOf(t.addedAt, at) else at)
+            }
+        }
+        for (oldId in prev.likedIds) {
+            if (oldId !in curLiked) deletes[deletionKey("liked", oldId)] = at
+        }
+
+        val curHistory = local.history.map { it.id }.toSet()
+        for (t in local.history) {
+            val k = deletionKey("history", t.id)
+            if (t.id !in prev.historyIds) adds[k] = at
+            else adds.putIfAbsent(k, if (t.addedAt > 0L) minOf(t.addedAt, at) else at)
+        }
+        for (oldId in prev.historyIds) {
+            if (oldId !in curHistory) deletes[deletionKey("history", oldId)] = at
+        }
+
+        val curPlaylists = local.playlists.map { it.id }.toSet()
+        for (pl in local.playlists) {
+            val k = deletionKey("playlists", pl.id)
+            if (pl.id !in prev.playlistIds) adds[k] = at
+            else adds.putIfAbsent(k, if (pl.createdAt > 0L) minOf(pl.createdAt, at) else at)
+        }
+        for (oldId in prev.playlistIds) {
+            if (oldId !in curPlaylists) deletes[deletionKey("playlists", oldId)] = at
+        }
+
+        for (pl in local.playlists) {
+            val curTracks = pl.tracks.map { it.id }.toSet()
+            val oldTracks = prev.playlistTrackIds[pl.id].orEmpty()
+            for (t in pl.tracks) {
+                val k = deletionKey("tracks", t.id, pl.id)
+                if (t.id !in oldTracks) adds[k] = at
+                else adds.putIfAbsent(k, if (t.addedAt > 0L) minOf(t.addedAt, at) else at)
+            }
+            for (oldTid in oldTracks) {
+                if (oldTid !in curTracks) deletes[deletionKey("tracks", oldTid, pl.id)] = at
+            }
+        }
+
+        return DeletionSyncState(
+            schema = 1,
+            clock = at,
+            floor = prev.deletionSync.floor,
+            adds = adds,
+            deletes = deletes,
+            edits = edits,
+            clears = clears,
+        )
+    }
+
+    private fun mergeStates(
+        local: LocalLibraryState,
+        localDeletions: DeletionSyncState,
+        remoteState: JsonObject?,
+        allowLocalMigrate: Boolean,
+        nowMs: Long,
+    ): MergedLibraryState {
+        val remoteDeletions = parseDeletionSync(remoteState?.get("deletionSync"))
+        val remoteLiked = parseTrackArray(remoteState?.get("liked")).map { track ->
+            val addTs = remoteDeletions.adds[deletionKey("liked", track.id)] ?: 0L
+            if (addTs > track.addedAt) track.copy(addedAt = addTs) else track
+        }
+        val remoteHistory = parseTrackArray(remoteState?.get("history")).map { track ->
+            val addTs = remoteDeletions.adds[deletionKey("history", track.id)] ?: 0L
+            if (addTs > track.addedAt) track.copy(addedAt = addTs) else track
+        }
+        val remotePlaylists = parsePlaylistArray(remoteState?.get("playlists")).map { pl ->
+            pl.copy(
+                tracks = pl.tracks.map { t ->
+                    val addTs = remoteDeletions.adds[deletionKey("tracks", t.id, pl.id)] ?: 0L
+                    if (addTs > t.addedAt) t.copy(addedAt = addTs) else t
+                }
+            )
+        }
+
+        val effLocal = if (allowLocalMigrate) local else LocalLibraryState(emptyList(), emptyList(), emptyList())
+
+        val joinedAdds = mutableMapOf<String, Long>().apply {
+            putAll(remoteDeletions.adds)
+            localDeletions.adds.forEach { (k, v) -> put(k, maxOf(this[k] ?: 0L, v)) }
+        }
+        val joinedDeletes = mutableMapOf<String, Long>().apply {
+            putAll(remoteDeletions.deletes)
+            localDeletions.deletes.forEach { (k, v) -> put(k, maxOf(this[k] ?: 0L, v)) }
+        }
+        val joinedEdits = mutableMapOf<String, Long>().apply {
+            putAll(remoteDeletions.edits)
+            localDeletions.edits.forEach { (k, v) -> put(k, maxOf(this[k] ?: 0L, v)) }
+        }
+        val joinedClears = mutableMapOf<String, Long>().apply {
+            putAll(remoteDeletions.clears)
+            localDeletions.clears.forEach { (k, v) -> put(k, maxOf(this[k] ?: 0L, v)) }
+        }
+        val joinedFloor = maxOf(localDeletions.floor, remoteDeletions.floor)
+
+        fun survives(scope: String, id: String, parent: String?, onLocal: Boolean, onRemote: Boolean): Boolean {
+            val key = deletionKey(scope, id, parent)
+            val delAt = joinedDeletes[key] ?: 0L
+            val clearAt = if (scope == "history") (joinedClears["history"] ?: 0L) else 0L
+            val addAt = joinedAdds[key] ?: 0L
+            if (delAt > 0L && delAt >= addAt) return false
+            if (clearAt > 0L && clearAt >= addAt) return false
+            if (joinedFloor > 0L) {
+                val localAdd = localDeletions.adds[key] ?: 0L
+                val remoteAdd = remoteDeletions.adds[key] ?: 0L
+                val localSurvivesFloor = onLocal && (localDeletions.floor >= joinedFloor || localAdd > joinedFloor)
+                val remoteSurvivesFloor = onRemote && (
+                    remoteDeletions.schema != 1 ||
+                        remoteDeletions.floor >= joinedFloor ||
+                        remoteAdd > joinedFloor
+                    )
+                if (!localSurvivesFloor && !remoteSurvivesFloor) return false
+            }
+            return onLocal || onRemote
+        }
+
+        val mergedLiked = mergeTrackLists(
+            local = effLocal.liked,
+            remote = remoteLiked,
+            preferNewerAddedAt = true,
+        ) { id, onL, onR ->
+            survives("liked", id, null, onL, onR)
+        }.let { list ->
+            val normalized = list.mapIndexed { idx, t ->
+                val rawAdded = t.addedAt
+                val fallbackTs = nowMs - idx.toLong()
+                val cleanAddedAt = if (rawAdded > 0L) {
+                    normalizeEpochMillis(rawAdded, nowMs, fallback = fallbackTs)
+                } else {
+                    0L
+                }
+                IndexedValue(idx, t.copy(addedAt = cleanAddedAt))
+            }
+            normalized
+                .sortedWith(
+                    compareByDescending<IndexedValue<SyncedTrackRecord>> { it.value.addedAt }
+                        .thenBy { it.index }
+                )
+                .map { it.value }
+        }
+        val mergedHistory = mergeTrackLists(effLocal.history, remoteHistory, preferNewerAddedAt = true) { id, onL, onR ->
+            survives("history", id, null, onL, onR)
+        }.take(MAX_HISTORY_SYNC)
+
+        val localPlMap = effLocal.playlists.associateBy { it.id }
+        val remotePlMap = remotePlaylists.associateBy { it.id }
+        val allPlIds = (localPlMap.keys + remotePlMap.keys).distinct()
+        val mergedPlaylists = ArrayList<SyncedPlaylistRecord>()
+
+        for (pid in allPlIds) {
+            val lp = localPlMap[pid]
+            val rp = remotePlMap[pid]
+            if (!survives("playlists", pid, null, lp != null, rp != null)) continue
+
+            val mergedTracks = mergeTrackLists(lp?.tracks.orEmpty(), rp?.tracks.orEmpty()) { tid, onL, onR ->
+                survives("tracks", tid, pid, onL, onR)
+            }.take(MAX_PLAYLIST_SONGS_SYNC)
+
+            val newer = when {
+                lp == null -> rp!!
+                rp == null -> lp
+                lp.orderedAt >= rp.orderedAt -> lp
+                else -> rp
+            }
+            mergedPlaylists += newer.copy(
+                thumb = newer.thumb.ifBlank { lp?.thumb.orEmpty().ifBlank { rp?.thumb.orEmpty() } },
+                tracks = mergedTracks,
+            )
+        }
+
+        val preservedExtras = mutableMapOf<String, JsonElement>()
+        remoteState?.forEach { (k, v) ->
+            if (k !in MANAGED_LIBRARY_KEYS) {
+                preservedExtras[k] = v
+            }
+        }
+
+        // Compact deletionSync metadata identically to Desktop (`deletion-sync.ts`) while preserving extra groups
+        val liveKeys = HashSet<String>()
+        mergedLiked.forEach { liveKeys += deletionKey("liked", it.id) }
+        mergedHistory.forEach { liveKeys += deletionKey("history", it.id) }
+        mergedPlaylists.forEach { pl ->
+            liveKeys += deletionKey("playlists", pl.id)
+            pl.tracks.forEach { t -> liveKeys += deletionKey("tracks", t.id, pl.id) }
+        }
+        // Preserve keys belonging to desktop-only groups (folders, followedArtists)
+        val extraGroupsPrefix = listOf("[\"folders\",", "[\"followedArtists\",")
+        joinedAdds.keys.forEach { k ->
+            if (extraGroupsPrefix.any { k.startsWith(it) }) liveKeys += k
+        }
+        // Ensure every live item in `liked`, `history`, `playlists`, `tracks` has a monotonic `adds` timestamp
+        val baseClock = maxOf(
+            localDeletions.clock,
+            remoteDeletions.clock,
+            joinedFloor,
+            nowMs,
+        )
+        mergedLiked.forEachIndexed { idx, t ->
+            val k = deletionKey("liked", t.id)
+            if ((joinedAdds[k] ?: 0L) <= 0L) {
+                joinedAdds[k] = if (t.addedAt > 0L) t.addedAt else (nowMs - idx.toLong())
+            }
+        }
+        mergedHistory.forEachIndexed { idx, t ->
+            val k = deletionKey("history", t.id)
+            if ((joinedAdds[k] ?: 0L) <= 0L) {
+                joinedAdds[k] = if (t.addedAt > 0L) t.addedAt else (nowMs - idx.toLong())
+            }
+        }
+        mergedPlaylists.forEach { pl ->
+            val pk = deletionKey("playlists", pl.id)
+            if ((joinedAdds[pk] ?: 0L) <= 0L) {
+                joinedAdds[pk] = if (pl.createdAt > 0L) pl.createdAt else nowMs
+            }
+            pl.tracks.forEachIndexed { idx, t ->
+                val tk = deletionKey("tracks", t.id, pl.id)
+                if ((joinedAdds[tk] ?: 0L) <= 0L) {
+                    joinedAdds[tk] = if (t.addedAt > 0L) t.addedAt else (nowMs - idx.toLong())
+                }
+            }
+        }
+
+        val sortedDeletes = joinedDeletes.entries.sortedWith(
+            compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key }
+        )
+        var compactedFloor = joinedFloor
+        for (entry in sortedDeletes.drop(TOMBSTONE_LIMIT)) {
+            compactedFloor = maxOf(compactedFloor, entry.value)
+        }
+        val compactedDeletes = sortedDeletes
+            .filter { it.value > compactedFloor }
+            .associate { it.key to it.value }
+            .toMutableMap()
+        val compactedAdds = joinedAdds.filterKeys { it in liveKeys }.toMutableMap()
+        val compactedEdits = joinedEdits.filterKeys { it in liveKeys }.toMutableMap()
+
+        var maxClock = maxOf(baseClock, compactedFloor)
+        compactedAdds.values.forEach { if (it > maxClock) maxClock = it }
+        compactedDeletes.values.forEach { if (it > maxClock) maxClock = it }
+        compactedEdits.values.forEach { if (it > maxClock) maxClock = it }
+        joinedClears.values.forEach { if (it > maxClock) maxClock = it }
+
+        return MergedLibraryState(
+            liked = mergedLiked,
+            history = mergedHistory,
+            playlists = mergedPlaylists,
+            deletionSync = DeletionSyncState(
+                schema = 1,
+                clock = maxClock,
+                floor = compactedFloor,
+                adds = compactedAdds,
+                deletes = compactedDeletes,
+                edits = compactedEdits,
+                clears = joinedClears,
+            ),
+            preservedExtraFields = preservedExtras,
+        )
+    }
+
+    private fun mergeTrackLists(
+        local: List<SyncedTrackRecord>,
+        remote: List<SyncedTrackRecord>,
+        preferNewerAddedAt: Boolean = false,
+        keep: (id: String, onLocal: Boolean, onRemote: Boolean) -> Boolean,
+    ): List<SyncedTrackRecord> {
+        val localMap = local.associateBy { it.id }
+        val remoteMap = remote.associateBy { it.id }
+        val out = ArrayList<SyncedTrackRecord>()
+        val seen = HashSet<String>()
+
+        for (item in local + remote) {
+            if (!seen.add(item.id)) continue
+            val l = localMap[item.id]
+            val r = remoteMap[item.id]
+            if (!keep(item.id, l != null, r != null)) continue
+            val chosen = when {
+                l == null -> r!!
+                r == null -> l
+                preferNewerAddedAt && r.addedAt > l.addedAt -> r.copy(
+                    addedAt = r.addedAt,
+                )
+                else -> l
+            }
+            out += chosen.copy(
+                thumb = chosen.thumb.ifBlank { r?.thumb.orEmpty().ifBlank { l?.thumb.orEmpty() } },
+                artist = chosen.artist.ifBlank { r?.artist.orEmpty().ifBlank { l?.artist.orEmpty() } },
+                addedAt = if (preferNewerAddedAt) {
+                    maxOf(l?.addedAt ?: 0L, r?.addedAt ?: 0L)
+                } else {
+                    chosen.addedAt
+                },
+            )
+        }
+        return out
+    }
+
+    private suspend fun applyMergedStateToRoom(
+        merged: MergedLibraryState,
+        localBefore: LocalLibraryState,
+        replayTracks: List<ReplayTrackRecord>,
+        nowMs: Long,
+    ): Boolean {
+        val now = LocalDateTime.now()
+        var mutated = false
+        database.withTransaction {
+            // 1. Apply Liked Songs (preserve newest-first timestamps and avoid identical timestamp collisions)
+            val mergedLikedIds = merged.liked.map { it.id }.toSet()
+            val localDateCounts = localBefore.liked.groupingBy { it.addedAt }.eachCount()
+            var lastAssignedMillis = Long.MAX_VALUE
+            merged.liked.forEachIndexed { idx, track ->
+                val rawTarget = if (track.addedAt > 0L) {
+                    normalizeEpochMillis(track.addedAt, nowMs, fallback = nowMs - idx.toLong())
+                } else {
+                    nowMs - idx.toLong()
+                }
+                val uniqueMillis = minOf(rawTarget, lastAssignedMillis - 1L).coerceAtLeast(1L)
+                lastAssignedMillis = uniqueMillis
+                val targetLikedDate = uniqueMillis.toLocalDateTimeOr(now)
+
+                val existing = getSongById(track.id)
+                val existingMs = existing?.song?.likedDate?.toEpochMillis() ?: 0L
+                val existingCollides = existingMs > 0L && (localDateCounts[existingMs] ?: 0) > 1
+                if (existing == null) {
+                    insert(track.toMediaMetadata(liked = true, likedDate = targetLikedDate))
+                    mutated = true
+                } else if (!existing.song.liked || existing.song.likedDate == null ||
+                    existingCollides || existingMs > nowMs + 120_000L || rawTarget > existingMs + 1_000L
+                ) {
+                    update(
+                        existing.song.copy(
+                            liked = true,
+                            likedDate = targetLikedDate,
+                            inLibrary = existing.song.inLibrary ?: targetLikedDate,
+                        )
+                    )
+                    mutated = true
+                }
+            }
+            for (oldLocalLiked in localBefore.liked) {
+                if (oldLocalLiked.id !in mergedLikedIds) {
+                    getSongById(oldLocalLiked.id)?.let { song ->
+                        if (song.song.liked) {
+                            update(song.song.copy(liked = false, likedDate = null))
+                            mutated = true
+                        }
+                    }
+                }
+            }
+
+            // 2. Apply Listening History & Replay (only insert tracks missing from local history)
+            val localHistoryIds = localBefore.history.map { it.id }.toMutableSet()
+            for (track in merged.history.reversed()) {
+                if (getSongById(track.id) == null) {
+                    insert(track.toMediaMetadata(liked = track.id in mergedLikedIds, likedDate = null))
+                    mutated = true
+                }
+                if (localHistoryIds.add(track.id)) {
+                    val ts = normalizeEpochMillis(track.addedAt, nowMs, nowMs)
+                    insert(
+                        Event(
+                            songId = track.id,
+                            timestamp = ts.toLocalDateTimeOr(now),
+                            playTime = (track.duration.coerceAtLeast(30)) * 1000L,
+                        )
+                    )
+                    mutated = true
+                }
+            }
+            for (replay in replayTracks.take(150)) {
+                val existing = getSongById(replay.id)
+                if (existing == null) {
+                    insert(
+                        SyncedTrackRecord(
+                            id = replay.id,
+                            title = replay.title,
+                            artist = replay.artist,
+                            thumb = replay.thumb,
+                            duration = 0,
+                        ).toMediaMetadata(liked = replay.id in mergedLikedIds, likedDate = null)
+                    )
+                    mutated = true
+                    getSongById(replay.id)?.let { inserted ->
+                        if (replay.ms > inserted.song.totalPlayTime) {
+                            update(inserted.song.copy(totalPlayTime = replay.ms))
+                            mutated = true
+                        }
+                    }
+                } else if (replay.ms > existing.song.totalPlayTime) {
+                    update(existing.song.copy(totalPlayTime = replay.ms))
+                    mutated = true
+                }
+                if (localHistoryIds.add(replay.id)) {
+                    val ts = normalizeEpochMillis(replay.lastAt, nowMs, nowMs)
+                    insert(
+                        Event(
+                            songId = replay.id,
+                            timestamp = ts.toLocalDateTimeOr(now),
+                            playTime = replay.ms.coerceAtLeast(30_000L),
+                        )
+                    )
+                    mutated = true
+                }
+            }
+
+            // 3. Apply Playlists & Songs inside Playlists (only rewrite if changed!)
+            val localPlMap = localBefore.playlists.associateBy { it.id }
+            val mergedPlaylistIds = merged.playlists.map { it.id }.toSet()
+            for (pl in merged.playlists) {
+                val existing = getPlaylistById(pl.id)
+                val existingLocalTracks = localPlMap[pl.id]?.tracks?.map { it.id }
+                val targetTrackIds = pl.tracks.map { it.id }
+                val needsMetaUpdate = existing == null ||
+                    existing.playlist.name != pl.name ||
+                    existing.playlist.bookmarkedAt == null ||
+                    (pl.thumb.isNotBlank() && existing.playlist.thumbnailUrl != pl.thumb)
+                val needsTracksUpdate = existing == null || existingLocalTracks != targetTrackIds
+
+                if (needsMetaUpdate) {
+                    val entity = existing?.playlist?.copy(
+                        name = pl.name,
+                        browseId = pl.browseId,
+                        thumbnailUrl = pl.thumb.ifBlank { existing.playlist.thumbnailUrl },
+                        bookmarkedAt = existing.playlist.bookmarkedAt ?: pl.createdAt.toLocalDateTimeOr(now),
+                        lastUpdateTime = pl.orderedAt.toLocalDateTimeOr(now),
+                    ) ?: PlaylistEntity(
+                        id = pl.id,
+                        name = pl.name,
+                        browseId = pl.browseId,
+                        createdAt = pl.createdAt.toLocalDateTimeOr(now),
+                        lastUpdateTime = pl.orderedAt.toLocalDateTimeOr(now),
+                        isEditable = true,
+                        bookmarkedAt = pl.createdAt.toLocalDateTimeOr(now),
+                        thumbnailUrl = pl.thumb.ifBlank { null },
+                    )
+                    if (existing == null) insert(entity) else update(entity)
+                    mutated = true
+                }
+
+                if (needsTracksUpdate) {
+                    clearPlaylist(pl.id)
+                    pl.tracks.forEachIndexed { idx, track ->
+                        if (getSongById(track.id) == null) {
+                            insert(track.toMediaMetadata(liked = track.id in mergedLikedIds, likedDate = null))
+                        }
+                        insert(
+                            PlaylistSongMap(
+                                playlistId = pl.id,
+                                songId = track.id,
+                                position = idx,
+                            )
+                        )
+                    }
+                    mutated = true
+                }
+            }
+
+            // Remove local playlists that were deleted on another device
+            for (oldPl in localBefore.playlists) {
+                if (oldPl.id !in mergedPlaylistIds) {
+                    getPlaylistById(oldPl.id)?.let {
+                        delete(it.playlist)
+                        mutated = true
+                    }
+                }
+            }
+        }
+        return mutated
+    }
+
+    private fun buildCloudEnvelope(merged: MergedLibraryState): JsonObject =
+        buildJsonObject {
+            put("version", 1)
+            put("state", buildJsonObject {
+                merged.preservedExtraFields.forEach { (k, v) -> put(k, v) }
+                put("liked", buildJsonArray { merged.liked.forEach { add(it.toJson()) } })
+                put("history", buildJsonArray { merged.history.forEach { add(it.toJson()) } })
+                put("playlists", buildJsonArray {
+                    merged.playlists.forEach { pl ->
+                        add(buildJsonObject {
+                            put("id", pl.id)
+                            put("name", pl.name)
+                            pl.browseId?.let { put("browseId", it) }
+                            put("thumb", pl.thumb)
+                            put("createdAt", pl.createdAt.coerceAtLeast(1L))
+                            put("orderedAt", pl.orderedAt.coerceAtLeast(1L))
+                            put("tracks", buildJsonArray { pl.tracks.forEach { add(it.toJson()) } })
+                        })
+                    }
+                })
+                put("deletionSync", buildJsonObject {
+                    put("schema", merged.deletionSync.schema)
+                    put("clock", merged.deletionSync.clock)
+                    put("floor", merged.deletionSync.floor)
+                    put("adds", buildJsonObject {
+                        merged.deletionSync.adds.toSortedMap().forEach { (k, v) -> put(k, v) }
+                    })
+                    put("deletes", buildJsonObject {
+                        merged.deletionSync.deletes.toSortedMap().forEach { (k, v) -> put(k, v) }
+                    })
+                    put("edits", buildJsonObject {
+                        merged.deletionSync.edits.toSortedMap().forEach { (k, v) -> put(k, v) }
+                    })
+                    put("clears", buildJsonObject {
+                        merged.deletionSync.clears.toSortedMap().forEach { (k, v) -> put(k, v) }
+                    })
+                })
+            })
+        }
+
+    private fun SyncedTrackRecord.toJson(): JsonObject = buildJsonObject {
+        put("id", id)
+        put("title", title)
+        put("artist", artist)
+        put("thumb", sanitizeHttpsUrl(thumb))
+        put("duration", duration.coerceAtLeast(0))
+        album?.let { put("album", it) }
+        if (explicit) put("explicit", true)
+        if (addedAt > 0L) put("addedAt", addedAt)
+    }
+
+    private fun parseTrackArray(element: JsonElement?): List<SyncedTrackRecord> {
+        val arr = element as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id")?.takeIf { it.isNotBlank() && !it.startsWith("local:") } ?: return@mapNotNull null
+            val title = obj.str("title") ?: return@mapNotNull null
+            val dur = obj["duration"]?.jsonPrimitive?.intOrNull
+                ?: obj["duration"]?.jsonPrimitive?.doubleOrNull?.roundToInt()
+                ?: 0
+            SyncedTrackRecord(
+                id = id,
+                title = title,
+                artist = obj.str("artist").orEmpty(),
+                thumb = sanitizeHttpsUrl(obj.str("thumb").orEmpty()),
+                duration = dur.coerceAtLeast(0),
+                album = obj.str("album"),
+                explicit = obj["explicit"]?.jsonPrimitive?.booleanOrNull ?: false,
+                addedAt = obj["addedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            )
+        }
+    }
+
+    private fun parsePlaylistArray(element: JsonElement?): List<SyncedPlaylistRecord> {
+        val arr = element as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id")?.takeIf { it.isNotBlank() && !it.startsWith("SPOTIFY_") } ?: return@mapNotNull null
+            val name = obj.str("name") ?: return@mapNotNull null
+            SyncedPlaylistRecord(
+                id = id,
+                name = name,
+                browseId = obj.str("browseId"),
+                thumb = sanitizeHttpsUrl(obj.str("thumb").orEmpty()),
+                createdAt = obj["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                orderedAt = obj["orderedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                tracks = parseTrackArray(obj["tracks"]),
+            )
+        }
+    }
+
+    private fun normalizeDeletionKey(rawKey: String): String? {
+        if (rawKey.startsWith("[")) {
+            return rawKey
+        }
+        val colonIdx = rawKey.indexOf(':')
+        if (colonIdx <= 0) return null
+        val group = rawKey.substring(0, colonIdx)
+        val rest = rawKey.substring(colonIdx + 1)
+        return when (group) {
+            "liked", "history", "playlists", "folders", "followedArtists", "searches" -> {
+                if (rest.isBlank()) null else deletionKey(group, rest)
+            }
+            "tracks" -> {
+                val sep = rest.indexOf(':')
+                if (sep <= 0 || sep >= rest.length - 1) null
+                else deletionKey("tracks", rest.substring(sep + 1), rest.substring(0, sep))
+            }
+            else -> null
+        }
+    }
+
+    private fun parseDeletionMap(el: JsonElement?, normalizeKeys: Boolean = true): MutableMap<String, Long> {
+        val obj = el as? JsonObject ?: return mutableMapOf()
+        val out = mutableMapOf<String, Long>()
+        for ((rawKey, v) in obj) {
+            val ts = v.jsonPrimitive.longOrNull ?: continue
+            if (ts <= 0L) continue
+            val key = if (normalizeKeys) normalizeDeletionKey(rawKey) ?: continue else rawKey
+            out[key] = maxOf(out[key] ?: 0L, ts)
+        }
+        return out
+    }
+
+    private fun parseDeletionSync(element: JsonElement?): DeletionSyncState {
+        val obj = element as? JsonObject ?: return DeletionSyncState(schema = 0)
+        val schema = obj["schema"]?.jsonPrimitive?.intOrNull ?: 0
+        val clock = obj["clock"]?.jsonPrimitive?.longOrNull ?: 0L
+        val floor = obj["floor"]?.jsonPrimitive?.longOrNull ?: 0L
+        val adds = parseDeletionMap(obj["adds"], normalizeKeys = true)
+        val deletes = parseDeletionMap(obj["deletes"], normalizeKeys = true)
+        val edits = parseDeletionMap(obj["edits"], normalizeKeys = true)
+        val clears = parseDeletionMap(obj["clears"], normalizeKeys = false)
+        return DeletionSyncState(
+            schema = schema,
+            clock = clock,
+            floor = floor,
+            adds = adds,
+            deletes = deletes,
+            edits = edits,
+            clears = clears,
+        )
+    }
+
+    private fun parseReplayBuckets(state: JsonObject?): List<JsonObject> {
+        val arr = state?.get("buckets") as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { it as? JsonObject }
+    }
+
+    private fun mergeReplayBuckets(
+        remoteBuckets: List<JsonObject>,
+        localHistory: List<SyncedTrackRecord>,
+    ): List<JsonObject> {
+        val byMonth = linkedMapOf<String, JsonObject>()
+        for (bucket in remoteBuckets) {
+            val month = bucket.str("month") ?: continue
+            byMonth[month] = bucket
+        }
+
+        if (localHistory.isEmpty()) return byMonth.values.toList()
+
+        val currentMonth = DateTimeFormatter.ofPattern("yyyy-MM").format(LocalDateTime.now())
+        val existingBucket = byMonth[currentMonth]
+        val existingTracks = (existingBucket?.get("tracks") as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+
+        for (track in localHistory) {
+            val prev = existingTracks[track.id] as? JsonObject
+            val prevMs = prev?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
+            val prevPlays = prev?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
+            val prevLastAt = prev?.get("lastAt")?.jsonPrimitive?.longOrNull ?: 0L
+            val addedMs = maxOf(prevMs, (track.duration.coerceAtLeast(30)) * 1000L)
+            val addedPlays = maxOf(prevPlays, 1L)
+            val lastAt = maxOf(prevLastAt, track.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+
+            existingTracks[track.id] = buildJsonObject {
+                put("title", track.title)
+                put("artist", track.artist)
+                put("thumb", sanitizeHttpsUrl(track.thumb))
+                put("ms", addedMs)
+                put("plays", addedPlays)
+                put("lastAt", lastAt)
+            }
+        }
+
+        val updatedBucket = buildJsonObject {
+            existingBucket?.forEach { (k, v) ->
+                if (k != "month" && k != "tracks") put(k, v)
+            }
+            put("month", currentMonth)
+            put("tracks", JsonObject(existingTracks))
+            if (existingBucket?.get("artists") == null) put("artists", buildJsonObject {})
+            if (existingBucket?.get("albums") == null) put("albums", buildJsonObject {})
+            if (existingBucket?.get("hours") == null) {
+                put("hours", buildJsonArray { repeat(24) { add(JsonPrimitive(0)) } })
+            }
+            if (existingBucket?.get("days") == null) put("days", buildJsonObject {})
+        }
+        byMonth[currentMonth] = updatedBucket
+        return byMonth.values.toList()
+    }
+
+    private fun aggregateReplayTracks(buckets: List<JsonObject>): List<ReplayTrackRecord> {
+        val map = linkedMapOf<String, ReplayTrackRecord>()
+        for (bucket in buckets) {
+            val tracks = bucket["tracks"] as? JsonObject ?: continue
+            for ((trackId, el) in tracks) {
+                if (trackId.isBlank() || trackId.startsWith("local:")) continue
+                val obj = el as? JsonObject ?: continue
+                val title = obj.str("title") ?: obj.str("name") ?: continue
+                val artist = obj.str("artist").orEmpty()
+                val thumb = sanitizeHttpsUrl(obj.str("thumb").orEmpty())
+                val ms = obj["ms"]?.jsonPrimitive?.longOrNull ?: 0L
+                val plays = obj["plays"]?.jsonPrimitive?.longOrNull ?: 0L
+                val lastAt = obj["lastAt"]?.jsonPrimitive?.longOrNull ?: 0L
+                val prev = map[trackId]
+                map[trackId] = if (prev == null) {
+                    ReplayTrackRecord(trackId, title, artist, thumb, ms, plays, lastAt)
+                } else {
+                    prev.copy(
+                        title = prev.title.ifBlank { title },
+                        artist = prev.artist.ifBlank { artist },
+                        thumb = prev.thumb.ifBlank { thumb },
+                        ms = prev.ms + ms,
+                        plays = prev.plays + plays,
+                        lastAt = maxOf(prev.lastAt, lastAt),
+                    )
+                }
+            }
+        }
+        return map.values.sortedByDescending { it.ms }
+    }
+
+    private fun parseTypedReplayBuckets(buckets: List<JsonObject>): List<ReplayBucket> {
+        val out = ArrayList<ReplayBucket>()
+        for (bucket in buckets) {
+            val month = bucket.str("month") ?: continue
+            val tracks = (bucket["tracks"] as? JsonObject)?.entries?.mapNotNull { (tid, el) ->
+                if (tid.isBlank() || tid.startsWith("local:")) return@mapNotNull null
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val title = obj.str("title") ?: obj.str("name") ?: return@mapNotNull null
+                ReplayTrackRecord(
+                    id = tid,
+                    title = title,
+                    artist = obj.str("artist").orEmpty(),
+                    thumb = sanitizeHttpsUrl(obj.str("thumb").orEmpty()),
+                    ms = obj["ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    plays = obj["plays"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    lastAt = obj["lastAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                )
+            }.orEmpty()
+
+            val artists = (bucket["artists"] as? JsonObject)?.entries?.mapNotNull { (_, el) ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                ReplayNameRecord(
+                    name = name,
+                    thumb = obj.str("thumb")?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() },
+                    ms = obj["ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    plays = obj["plays"]?.jsonPrimitive?.longOrNull ?: 0L,
+                )
+            }.orEmpty()
+
+            val albums = (bucket["albums"] as? JsonObject)?.entries?.mapNotNull { (_, el) ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                ReplayNameRecord(
+                    name = name,
+                    artist = obj.str("artist"),
+                    thumb = obj.str("thumb")?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() },
+                    ms = obj["ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    plays = obj["plays"]?.jsonPrimitive?.longOrNull ?: 0L,
+                )
+            }.orEmpty()
+
+            val rawHours = (bucket["hours"] as? JsonArray)?.map {
+                (it as? JsonPrimitive)?.longOrNull ?: 0L
+            }.orEmpty()
+            val hours = if (rawHours.size == 24) rawHours else List(24) { i -> rawHours.getOrNull(i) ?: 0L }
+
+            val days = (bucket["days"] as? JsonObject)?.entries?.mapNotNull { (day, el) ->
+                val ms = (el as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
+                if (ms > 0L) day to ms else null
+            }?.toMap().orEmpty()
+
+            out += ReplayBucket(
+                month = month,
+                tracks = tracks,
+                artists = artists,
+                albums = albums,
+                hours = hours,
+                days = days,
+            )
+        }
+        return out.sortedBy { it.month }
+    }
+
+    private fun buildReplayEnvelope(
+        buckets: List<JsonObject>,
+        remoteState: JsonObject?,
+    ): JsonObject = buildJsonObject {
+        put("version", 1)
+        put("state", buildJsonObject {
+            remoteState?.forEach { (k, v) ->
+                if (k != "buckets") put(k, v)
+            }
+            put("buckets", JsonArray(buckets))
+        })
+    }
+
+    private suspend fun loadSnapshot(): LocalSyncSnapshot {
+        val raw = context.dataStore.data.first()[SupabaseSyncMetaJsonKey].orEmpty()
+        if (raw.isBlank()) return LocalSyncSnapshot()
+        return runCatching { json.decodeFromString<LocalSyncSnapshot>(raw) }.getOrDefault(LocalSyncSnapshot())
+    }
+
+    private suspend fun saveSnapshot(snapshot: LocalSyncSnapshot) {
+        context.dataStore.edit {
+            it[SupabaseSyncMetaJsonKey] = json.encodeToString(snapshot)
+        }
+    }
+
+    private fun Song.toSyncedTrack(addedAt: Long): SyncedTrackRecord =
+        SyncedTrackRecord(
+            id = song.id,
+            title = song.title,
+            artist = artists.joinToString(", ") { it.name },
+            thumb = sanitizeHttpsUrl(song.thumbnailUrl.orEmpty()),
+            duration = song.duration.coerceAtLeast(0),
+            album = song.albumName ?: album?.title,
+            explicit = song.explicit,
+            addedAt = addedAt,
+        )
+
+    private fun SyncedTrackRecord.toMediaMetadata(liked: Boolean, likedDate: LocalDateTime?): MediaMetadata =
+        MediaMetadata(
+            id = id,
+            title = title,
+            artists = artist.split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { MediaMetadata.Artist(id = null, name = it) },
+            duration = duration,
+            thumbnailUrl = thumb.ifBlank { null },
+            album = album?.let { MediaMetadata.Album(id = "album_$id", title = it) },
+            explicit = explicit,
+            liked = liked,
+            likedDate = likedDate,
+            inLibrary = if (liked) likedDate ?: LocalDateTime.now() else null,
+        )
+
+    private fun sanitizeHttpsUrl(url: String): String =
+        if (url.startsWith("https://") || url.startsWith("http://")) url else ""
+
+    private fun LocalDateTime.toEpochMillis(): Long =
+        atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    private fun Long.toLocalDateTimeOr(fallback: LocalDateTime): LocalDateTime =
+        if (this > 0L) LocalDateTime.ofInstant(Instant.ofEpochMilli(this), ZoneId.systemDefault()) else fallback
+
+    private fun normalizeEpochMillis(rawMs: Long, nowMs: Long, fallback: Long): Long {
+        if (rawMs <= 0L) return fallback
+        // Recover timestamps written earlier when local wall-clock time was mistakenly interpreted as UTC
+        if (rawMs > nowMs + 120_000L) {
+            val zoneOffsetMs = ZoneId.systemDefault().rules.getOffset(Instant.ofEpochMilli(nowMs)).totalSeconds * 1000L
+            val shifted = if (zoneOffsetMs > 0L) rawMs - zoneOffsetMs else rawMs
+            return minOf(shifted, nowMs).coerceAtLeast(1L)
+        }
+        return rawMs
+    }
+
+    private fun JsonObject.str(key: String): String? {
+        val el = this[key] ?: return null
+        if (el is JsonNull) return null
+        return el.jsonPrimitive.contentOrNull
+    }
+
+    private fun timestampsMatch(a: String?, b: String?): Boolean {
+        if (a == null && b == null) return true
+        if (a == null || b == null) return false
+        if (a == b) return true
+        val msA = runCatching { Instant.parse(a).toEpochMilli() }.getOrNull()
+        val msB = runCatching { Instant.parse(b).toEpochMilli() }.getOrNull()
+        return msA != null && msB != null && msA == msB
+    }
+
+    private fun libraryDiffersFromRemote(
+        remoteState: JsonObject?,
+        merged: MergedLibraryState,
+    ): Boolean {
+        if (remoteState == null) return true
+        val remoteLikedIds = parseTrackArray(remoteState["liked"]).map { it.id }
+        if (remoteLikedIds != merged.liked.map { it.id }) return true
+
+        val remoteHistoryIds = parseTrackArray(remoteState["history"]).map { it.id }
+        if (remoteHistoryIds != merged.history.map { it.id }) return true
+
+        val remotePlaylists = parsePlaylistArray(remoteState["playlists"])
+        if (remotePlaylists.size != merged.playlists.size) return true
+        val mergedById = merged.playlists.associateBy { it.id }
+        for (rp in remotePlaylists) {
+            val mp = mergedById[rp.id] ?: return true
+            if (rp.name != mp.name) return true
+            if (rp.tracks.map { it.id } != mp.tracks.map { it.id }) return true
+        }
+        return false
+    }
+
+    private fun replayDiffersFromRemote(
+        remoteBuckets: List<JsonObject>,
+        mergedBuckets: List<JsonObject>,
+    ): Boolean {
+        if (remoteBuckets.size != mergedBuckets.size) return true
+        val rAgg = aggregateReplayTracks(remoteBuckets).associateBy { it.id }
+        val mAgg = aggregateReplayTracks(mergedBuckets).associateBy { it.id }
+        if (rAgg.keys != mAgg.keys) return true
+        for ((id, m) in mAgg) {
+            val r = rAgg[id] ?: return true
+            if (m.ms != r.ms || m.plays != r.plays) return true
+        }
+        return false
+    }
+
+    companion object {
+        private const val STORE_LIBRARY = "library"
+        private const val STORE_LISTENING_HISTORY = "listening-history"
+        private const val PUSH_DEBOUNCE_MS = 1_500L
+        private const val ECHO_GUARD_MS = 350L
+        private const val LIVE_SYNC_POLL_MS = 12_000L
+        private const val RESUME_SYNC_MIN_GAP_MS = 4_000L
+        private const val MAX_HISTORY_SYNC = 200
+        private const val MAX_PLAYLIST_SONGS_SYNC = 400
+        private const val TOMBSTONE_LIMIT = 512
+        private val MANAGED_LIBRARY_KEYS = setOf("liked", "history", "playlists", "deletionSync")
+    }
+}

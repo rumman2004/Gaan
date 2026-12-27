@@ -23,6 +23,7 @@ import com.music.innertube.models.filterYoutubeShorts
 import com.music.innertube.pages.ExplorePage
 import com.music.innertube.pages.HomePage
 import com.music.innertube.utils.completed
+import iad1tya.echo.music.ai.AiRecommendationHelper
 import iad1tya.echo.music.constants.HideExplicitKey
 import iad1tya.echo.music.constants.HideVideoSongsKey
 import iad1tya.echo.music.constants.HideYoutubeShortsKey
@@ -32,11 +33,16 @@ import iad1tya.echo.music.constants.QuickPicksKey
 import iad1tya.echo.music.db.MusicDatabase
 import iad1tya.echo.music.db.entities.Album
 import iad1tya.echo.music.db.entities.LocalItem
+import iad1tya.echo.music.db.entities.Playlist
+import iad1tya.echo.music.db.entities.PlaylistEntity
 import iad1tya.echo.music.db.entities.Song
 import iad1tya.echo.music.db.entities.SpeedDialItem
 import iad1tya.echo.music.extensions.filterVideoSongs
 import iad1tya.echo.music.extensions.toEnum
 import iad1tya.echo.music.models.SimilarRecommendation
+import iad1tya.echo.music.spotify.LiveSpotifyRepository
+import iad1tya.echo.music.supabase.SupabaseAuthManager
+import iad1tya.echo.music.supabase.SupabaseSyncRepository
 import iad1tya.echo.music.utils.SyncUtils
 import iad1tya.echo.music.utils.dataStore
 import iad1tya.echo.music.utils.get
@@ -70,15 +76,32 @@ data class CommunityPlaylistItem(
     val songs: List<SongItem>
 )
 
+data class HomePlaylistCardModel(
+    val playlist: Playlist,
+    val coverUrls: List<String>,
+)
+
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     @ApplicationContext val context: Context,
     val database: MusicDatabase,
     val syncUtils: SyncUtils,
+    val liveSpotifyRepository: LiveSpotifyRepository,
+    val supabaseAuthManager: SupabaseAuthManager,
+    val supabaseSyncRepository: SupabaseSyncRepository,
 ) : ViewModel() {
     val isRefreshing = MutableStateFlow(false)
     val isLoading = MutableStateFlow(false)
     val isRandomizing = MutableStateFlow(false)
+    val isGeneratingAi = MutableStateFlow(false)
+    private val aiInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastAiAttemptMs = 0L
+
+    val spotifySession = liveSpotifyRepository.session
+    val spotifyPlaylists = liveSpotifyRepository.playlists
+    val gaanSession = supabaseAuthManager.session
+    val cloudReplayTracks = supabaseSyncRepository.cloudReplayTracks
 
     private val quickPicksEnum = context.dataStore.data.map {
         it[QuickPicksKey].toEnum(QuickPicks.QUICK_PICKS)
@@ -90,6 +113,40 @@ class HomeViewModel @Inject constructor(
     val keepListening = MutableStateFlow<List<LocalItem>?>(null)
     val similarRecommendations = MutableStateFlow<List<SimilarRecommendation>?>(null)
     val accountPlaylists = database.localAndSpotifyPlaylists().stateIn(viewModelScope, SharingStarted.Lazily, null)
+    val homePlaylistsWithCovers: StateFlow<List<HomePlaylistCardModel>> =
+        combine(
+            database.allPlaylistsIncludingUnbookmarked(),
+            supabaseSyncRepository.syncStatus,
+        ) { all, _ -> all }
+            .map { playlists ->
+                playlists
+                    .filter { p ->
+                        val e = p.playlist
+                        !e.id.startsWith("SPOTIFY_") &&
+                            e.id != PlaylistEntity.LIKED_PLAYLIST_ID &&
+                            e.id != PlaylistEntity.DOWNLOADED_PLAYLIST_ID &&
+                            e.name != "Recommended by AI" &&
+                            !e.id.startsWith("LP_AI")
+                    }
+                    .sortedWith(
+                        compareByDescending<Playlist> { it.playlist.isPinned }
+                            .thenByDescending { it.playlist.lastUpdateTime ?: it.playlist.createdAt }
+                    )
+                    .map { pl ->
+                        val songsThumbs = runCatching {
+                            database.playlistSongs(pl.id).first()
+                                .mapNotNull { it.song.song.thumbnailUrl?.takeIf { u -> u.isNotBlank() } }
+                                .distinct()
+                                .take(4)
+                        }.getOrDefault(emptyList())
+                        val covers = buildList {
+                            pl.playlist.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            songsThumbs.forEach { if (it !in this) add(it) }
+                        }.take(4)
+                        HomePlaylistCardModel(playlist = pl, coverUrls = covers)
+                    }
+            }
+            .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
     val homePage = MutableStateFlow<HomePage?>(null)
     val explorePage = MutableStateFlow<ExplorePage?>(null)
     val communityPlaylists = MutableStateFlow<List<CommunityPlaylistItem>?>(null)
@@ -575,6 +632,45 @@ class HomeViewModel @Inject constructor(
         loadNetworkDataPhase()
         
         isLoading.value = false
+
+        // Trigger Supabase Cloud AI suggestions & Spotify home playlists in background
+        viewModelScope.launch(Dispatchers.IO) {
+            ensureAiRecommendations(force = false)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = liveSpotifyRepository.restoreSession()
+            if (s.isConnected && s.problem == null && liveSpotifyRepository.playlists.value.isEmpty()) {
+                liveSpotifyRepository.loadUserPlaylists(forceRefresh = false)
+            }
+        }
+    }
+
+    fun refreshAiRecommendations(force: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            ensureAiRecommendations(force = force)
+        }
+    }
+
+    private suspend fun ensureAiRecommendations(force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - lastAiAttemptMs < 30 * 60_000L) return
+        if (!aiInFlight.compareAndSet(false, true)) return
+        try {
+            val existing = aiRecommendedPlaylist.value
+            val isStale = existing == null || existing.second.isEmpty() || existing.first.playlist.lastUpdateTime?.let {
+                java.time.Duration.between(it, java.time.LocalDateTime.now()).toHours() >= 6
+            } ?: true
+            if (!force && !isStale) return
+
+            lastAiAttemptMs = nowMs
+            isGeneratingAi.value = true
+            runCatching {
+                AiRecommendationHelper.generateRecommendations(context)
+            }
+        } finally {
+            isGeneratingAi.value = false
+            aiInFlight.set(false)
+        }
     }
 
     private val _isLoadingMore = MutableStateFlow(false)
@@ -648,6 +744,10 @@ class HomeViewModel @Inject constructor(
             try {
                 isRefreshing.value = true
                 load()
+                if (liveSpotifyRepository.session.value.let { it.isConnected && it.problem == null }) {
+                    liveSpotifyRepository.loadUserPlaylists(forceRefresh = true)
+                }
+                ensureAiRecommendations(force = true)
             } finally {
                 isRefreshing.value = false
             }

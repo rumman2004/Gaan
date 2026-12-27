@@ -27,7 +27,9 @@ plugins {
 
 // Copy the already-cropped square launcher artwork into every Android mipmap density.
 // Avoid java.awt/ImageIO: those desktop APIs are not available in the Gradle runtime.
-val gaanLauncherSource = rootProject.file("assets/Gaan.png")
+val gaanLauncherSource = listOf("assets/Gaan.png", "assets/Gaan-icon.png", "assets/Gaan-logo.png")
+    .map { rootProject.file(it) }
+    .firstOrNull { it.isFile } ?: rootProject.file("assets/Gaan.png")
 val gaanLauncherResDir = layout.buildDirectory.dir("generated/gaanLauncherRes")
 
 val generateGaanLauncherIcons = tasks.register("generateGaanLauncherIcons") {
@@ -80,8 +82,8 @@ android {
         applicationId = "com.gaan.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 539
-        versionName = "5.8.97"
+        versionCode = 540
+        versionName = "5.9.00"
 
         buildConfigField("String", "GIT_HASH", "\"${getGitHash()}\"")
 
@@ -108,6 +110,16 @@ android {
 
         buildConfigField("String", "FLOW_NEURO_BASE_URL", project.findProperty("FLOW_NEURO_BASE_URL")?.toString()?.let { "\"$it\"" } ?: "\"https://api.flowneuroengine.com\"")
         buildConfigField("String", "FLOW_NEURO_API_KEY", project.findProperty("FLOW_NEURO_API_KEY")?.toString()?.let { "\"$it\"" } ?: "\"\"")
+
+        // Supabase Cloud Auth, Sync & AI Recommendations
+        val supabaseUrl = localProperties.getProperty("GAAN_SUPABASE_URL")
+            ?: System.getenv("GAAN_SUPABASE_URL")
+            ?: "https://hbzwisaftgjkcnnknhou.supabase.co"
+        val supabaseAnonKey = localProperties.getProperty("GAAN_SUPABASE_KEY")
+            ?: System.getenv("GAAN_SUPABASE_KEY")
+            ?: "sb_publishable_WsLkSzNlhIcmiFwAjqVTjA_QDXVIXdB"
+        buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
+        buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
 
 //add nightly build label support
         val isNightly = project.hasProperty("nightly") && project.property("nightly") == "true"

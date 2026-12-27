@@ -10,6 +10,10 @@ import com.music.innertube.pages.HistoryPage
 import iad1tya.echo.music.constants.HideVideoSongsKey
 import iad1tya.echo.music.constants.HistorySource
 import iad1tya.echo.music.db.MusicDatabase
+import iad1tya.echo.music.supabase.GaanSessionInfo
+import iad1tya.echo.music.supabase.SupabaseAuthManager
+import iad1tya.echo.music.supabase.SupabaseSyncRepository
+import iad1tya.echo.music.supabase.SyncedTrackRecord
 import iad1tya.echo.music.utils.dataStore
 import iad1tya.echo.music.utils.reportException
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -18,6 +22,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -35,8 +41,16 @@ class HistoryViewModel
 constructor(
     @ApplicationContext private val context: Context,
     val database: MusicDatabase,
+    private val authManager: SupabaseAuthManager,
+    private val syncRepository: SupabaseSyncRepository,
 ) : ViewModel() {
-    var historySource = MutableStateFlow(HistorySource.LOCAL)
+    var historySource = MutableStateFlow(HistorySource.ALL)
+
+    val gaanSession: StateFlow<GaanSessionInfo> = authManager.session
+    val cloudHistory: StateFlow<List<SyncedTrackRecord>> = syncRepository.cloudHistory
+
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     private val today = LocalDate.now()
     private val thisMonday = today.with(DayOfWeek.MONDAY)
@@ -81,7 +95,25 @@ constructor(
             }.stateIn(viewModelScope, SharingStarted.Lazily, emptyMap())
 
     init {
-        fetchRemoteHistory()
+        refreshAllHistory()
+    }
+
+    fun refreshAllHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRefreshing.value = true
+            try {
+                if (authManager.session.value.isSignedInAccount) {
+                    syncRepository.syncNow(isNewAccount = false)
+                }
+                YouTube.musicHistory().onSuccess {
+                    historyPage.value = it
+                }.onFailure {
+                    reportException(it)
+                }
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
     }
 
     fun fetchRemoteHistory() {

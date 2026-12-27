@@ -96,7 +96,7 @@ inline fun <reified T : Enum<T>> SortHeader(
                         },
                     ) {
                         val rotation: Float by animateFloatAsState(
-                            targetValue = if (sortDescending) 180f else 0f,
+                            targetValue = if (sortDescending) 0f else 180f,
                             label = "Trailing Icon Rotation",
                         )
                         Icon(

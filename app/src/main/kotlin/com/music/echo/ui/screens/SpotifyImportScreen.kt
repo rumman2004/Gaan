@@ -305,7 +305,7 @@ private fun SpotifyImportProgressDialog(
 }
 
 @Composable
-private fun SpotifyLoginSheet(
+fun SpotifyLoginSheet(
     onDismiss: () -> Unit,
     onCookiesCaptured: (spDc: String, spKey: String) -> Unit,
 ) {

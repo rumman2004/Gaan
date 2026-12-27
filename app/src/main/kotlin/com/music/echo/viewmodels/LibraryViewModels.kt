@@ -45,6 +45,8 @@ import iad1tya.echo.music.extensions.filterVideoSongs
 import iad1tya.echo.music.extensions.filterYoutubeShorts
 import iad1tya.echo.music.extensions.toEnum
 import iad1tya.echo.music.playback.DownloadUtil
+import iad1tya.echo.music.supabase.SupabaseAuthManager
+import iad1tya.echo.music.supabase.SupabaseSyncRepository
 import iad1tya.echo.music.utils.SyncUtils
 import iad1tya.echo.music.utils.dataStore
 import iad1tya.echo.music.utils.reportException
@@ -55,13 +57,16 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.ZoneId
 import javax.inject.Inject
 
 @HiltViewModel
@@ -72,7 +77,17 @@ constructor(
     database: MusicDatabase,
     downloadUtil: DownloadUtil,
     private val syncUtils: SyncUtils,
+    private val supabaseAuthManager: SupabaseAuthManager,
+    private val supabaseSyncRepository: SupabaseSyncRepository,
 ) : ViewModel() {
+    init {
+        if (supabaseAuthManager.session.value.isSignedInAccount) {
+            viewModelScope.launch(Dispatchers.IO) {
+                supabaseSyncRepository.syncNow(isNewAccount = false)
+            }
+        }
+    }
+
     val allSongs =
         context.dataStore.data
             .map {
@@ -91,7 +106,55 @@ constructor(
                 val (hideExplicit, hideVideoSongs) = hideConfig
                 when (filter) {
                     SongFilter.LIBRARY -> database.songs(sortType, descending).map { it.filterExplicit(hideExplicit).filterVideoSongs(hideVideoSongs) }
-                    SongFilter.LIKED -> database.likedSongs(sortType, descending).map { it.filterExplicit(hideExplicit).filterVideoSongs(hideVideoSongs) }
+                    SongFilter.LIKED -> combine(
+                        database.likedSongs(sortType, descending),
+                        supabaseSyncRepository.cloudLiked,
+                    ) { dbSongs, cloudSongs ->
+                        val existingIds = dbSongs.mapTo(HashSet()) { it.id }
+                        val extraFromCloud = cloudSongs
+                            .filter { it.id !in existingIds }
+                            .map { rec ->
+                                iad1tya.echo.music.db.entities.Song(
+                                    song = iad1tya.echo.music.db.entities.SongEntity(
+                                        id = rec.id,
+                                        title = rec.title,
+                                        duration = rec.duration,
+                                        thumbnailUrl = rec.thumb.ifBlank { null },
+                                        albumName = rec.album,
+                                        explicit = rec.explicit,
+                                        liked = true,
+                                        likedDate = if (rec.addedAt > 0L) {
+                                            LocalDateTime.ofInstant(Instant.ofEpochMilli(rec.addedAt), ZoneId.systemDefault())
+                                        } else {
+                                            LocalDateTime.now()
+                                        },
+                                    ),
+                                    artists = rec.artist.split(",")
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .mapIndexed { idx, name ->
+                                            iad1tya.echo.music.db.entities.ArtistEntity(
+                                                id = "cloud_${rec.id}_$idx",
+                                                name = name,
+                                            )
+                                        },
+                                    album = null,
+                                )
+                            }
+                        val merged = if (extraFromCloud.isEmpty()) {
+                            dbSongs
+                        } else {
+                            val combined = dbSongs + extraFromCloud
+                            val sorted = when (sortType) {
+                                SongSortType.CREATE_DATE -> combined.sortedBy { it.song.likedDate ?: LocalDateTime.MIN }
+                                SongSortType.NAME -> combined.sortedBy { it.song.title.lowercase() }
+                                SongSortType.ARTIST -> combined.sortedBy { s -> s.artists.joinToString("") { it.name }.lowercase() }
+                                SongSortType.PLAY_TIME -> combined.sortedBy { it.song.totalPlayTime }
+                            }
+                            if (descending) sorted.asReversed() else sorted
+                        }
+                        merged.filterExplicit(hideExplicit).filterVideoSongs(hideVideoSongs)
+                    }
                     SongFilter.DOWNLOADED -> database.downloadedSongs(sortType, descending).map { it.filterExplicit(hideExplicit).filterVideoSongs(hideVideoSongs) }
                     SongFilter.UPLOADED -> database.uploadedSongs(sortType, descending).map { it.filterExplicit(hideExplicit).filterVideoSongs(hideVideoSongs) }
                     SongFilter.EXPORTED -> {
@@ -102,7 +165,12 @@ constructor(
             }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     fun syncLikedSongs() {
-        viewModelScope.launch(Dispatchers.IO) { syncUtils.syncLikedSongs() }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (supabaseAuthManager.session.value.isSignedInAccount) {
+                supabaseSyncRepository.syncNow(isNewAccount = false)
+            }
+            syncUtils.syncLikedSongs()
+        }
     }
 
     fun syncLibrarySongs() {
@@ -231,7 +299,17 @@ constructor(
     @ApplicationContext context: Context,
     database: MusicDatabase,
     private val syncUtils: SyncUtils,
+    private val supabaseAuthManager: SupabaseAuthManager,
+    private val supabaseSyncRepository: SupabaseSyncRepository,
 ) : ViewModel() {
+    init {
+        if (supabaseAuthManager.session.value.isSignedInAccount) {
+            viewModelScope.launch(Dispatchers.IO) {
+                supabaseSyncRepository.syncNow(isNewAccount = false)
+            }
+        }
+    }
+
     val allPlaylists =
         context.dataStore.data
             .map {
@@ -246,7 +324,12 @@ constructor(
             }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     fun sync() {
-        viewModelScope.launch(Dispatchers.IO) { syncUtils.syncSavedPlaylists() }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (supabaseAuthManager.session.value.isSignedInAccount) {
+                supabaseSyncRepository.syncNow(isNewAccount = false)
+            }
+            syncUtils.syncSavedPlaylists()
+        }
     }
 
     val topValue =
@@ -292,12 +375,17 @@ constructor(
     @ApplicationContext context: Context,
     database: MusicDatabase,
     private val syncUtils: SyncUtils,
+    private val supabaseAuthManager: SupabaseAuthManager,
+    private val supabaseSyncRepository: SupabaseSyncRepository,
 ) : ViewModel() {
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing = _isRefreshing.asStateFlow()
 
     val syncAllLibrary = {
          viewModelScope.launch(Dispatchers.IO) {
+             if (supabaseAuthManager.session.value.isSignedInAccount) {
+                 supabaseSyncRepository.syncNow(isNewAccount = false)
+             }
              syncUtils.tryAutoSync()
          }
     }
@@ -305,6 +393,9 @@ constructor(
     fun refresh() {
         viewModelScope.launch(Dispatchers.IO) {
             _isRefreshing.value = true
+            if (supabaseAuthManager.session.value.isSignedInAccount) {
+                supabaseSyncRepository.syncNow(isNewAccount = false)
+            }
             syncUtils.performFullSyncSuspend()
             _isRefreshing.value = false
         }

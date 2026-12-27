@@ -169,6 +169,13 @@ fun LibraryScreen(navController: NavController) {
                         onDismissRequest = { showImportMenu = false }
                     ) {
                         androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Open Spotify (Live)") },
+                            onClick = {
+                                showImportMenu = false
+                                navController.navigate("spotify_hub")
+                            }
+                        )
+                        androidx.compose.material3.DropdownMenuItem(
                             text = { Text("Import from Spotify") },
                             onClick = {
                                 showImportMenu = false

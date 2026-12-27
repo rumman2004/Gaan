@@ -73,9 +73,11 @@ import iad1tya.echo.music.constants.HistorySource
 import iad1tya.echo.music.constants.InnerTubeCookieKey
 import iad1tya.echo.music.extensions.metadata
 import iad1tya.echo.music.extensions.toMediaItem
+import iad1tya.echo.music.models.MediaMetadata
 import iad1tya.echo.music.models.toMediaMetadata
 import iad1tya.echo.music.playback.queues.ListQueue
 import iad1tya.echo.music.playback.queues.YouTubeQueue
+import iad1tya.echo.music.supabase.SyncedTrackRecord
 import iad1tya.echo.music.ui.component.ChipsRow
 import iad1tya.echo.music.ui.component.HideOnScrollFAB
 import iad1tya.echo.music.ui.component.IconButton
@@ -139,12 +141,19 @@ fun HistoryScreen(
     val historySource by viewModel.historySource.collectAsState()
 
     val historyPage by viewModel.historyPage.collectAsState()
-    
+    val cloudHistory by viewModel.cloudHistory.collectAsState()
+    val gaanSession by viewModel.gaanSession.collectAsState()
+    val isRefreshing by viewModel.isRefreshing.collectAsState()
+
     val events by viewModel.events.collectAsState()
 
     val innerTubeCookie by rememberPreference(InnerTubeCookieKey, "")
     val isLoggedIn = remember(innerTubeCookie) {
         "SAPISID" in parseCookieString(innerTubeCookie)
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshAllHistory()
     }
 
     fun dateAgoToString(dateAgo: DateAgo): String {
@@ -190,6 +199,17 @@ fun HistoryScreen(
         }
     }
 
+    val filteredCloudHistory = remember(cloudHistory, query) {
+        if (query.text.isEmpty()) {
+            cloudHistory
+        } else {
+            cloudHistory.filter {
+                it.title.contains(query.text, ignoreCase = true) ||
+                    it.artist.contains(query.text, ignoreCase = true)
+            }
+        }
+    }
+
     val allEvents = remember(filteredEvents) {
         filteredEvents.values.flatten()
     }
@@ -218,36 +238,75 @@ fun HistoryScreen(
             )
         ) {
             item(key = "chips_row") {
+                val chips = buildList {
+                    add(HistorySource.ALL to "All")
+                    add(HistorySource.LOCAL to stringResource(R.string.local_history))
+                    if (gaanSession.isSignedInAccount) {
+                        add(HistorySource.CLOUD to "GAAN Cloud")
+                    }
+                    if (isLoggedIn) {
+                        add(HistorySource.REMOTE to stringResource(R.string.remote_history))
+                    }
+                }
                 ChipsRow(
-                    chips = if (isLoggedIn) listOf(
-                        HistorySource.LOCAL to stringResource(R.string.local_history),
-                        HistorySource.REMOTE to stringResource(R.string.remote_history),
-                    ) else {
-                        listOf(HistorySource.LOCAL to stringResource(R.string.local_history))
-                    },
+                    chips = chips,
                     currentValue = historySource,
                     onValueUpdate = {
                         viewModel.historySource.value = it
-                        if (it == HistorySource.REMOTE){
-                            viewModel.fetchRemoteHistory()
+                        when (it) {
+                            HistorySource.ALL -> viewModel.refreshAllHistory()
+                            HistorySource.CLOUD -> viewModel.refreshAllHistory()
+                            HistorySource.REMOTE -> viewModel.fetchRemoteHistory()
+                            HistorySource.LOCAL -> Unit
                         }
                     }
                 )
             }
 
-            if (historySource == HistorySource.REMOTE && isLoggedIn) {
-                filteredRemoteContent?.forEach { section ->
-                    stickyHeader {
+            if (historySource == HistorySource.CLOUD) {
+                stickyHeader {
+                    PixelHistorySectionHeader(
+                        title = "GAAN Cloud History (${filteredCloudHistory.size})",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                itemsIndexed(
+                    items = filteredCloudHistory,
+                    key = { index, item -> "cloud_${item.id}_$index" }
+                ) { index, track ->
+                    CloudHistoryRow(
+                        track = track,
+                        isActive = track.id == mediaMetadata?.id,
+                        onClick = {
+                            if (track.id == mediaMetadata?.id) {
+                                playerConnection.togglePlayPause()
+                            } else {
+                                playerConnection.playQueue(
+                                    ListQueue(
+                                        title = "GAAN Cloud History",
+                                        items = filteredCloudHistory.map { it.toHistoryMediaMetadata().toMediaItem() },
+                                        startIndex = index
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+
+            if ((historySource == HistorySource.REMOTE || historySource == HistorySource.ALL) && isLoggedIn) {
+                filteredRemoteContent?.forEachIndexed { secIdx, section ->
+                    stickyHeader(key = "ytm_header_${secIdx}_${section.title}") {
                         PixelHistorySectionHeader(
-                            title = section.title,
+                            title = if (historySource == HistorySource.ALL) "YouTube Music · ${section.title}" else section.title,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
 
-                    items(
+                    itemsIndexed(
                         items = section.songs,
-                        key = { "${section.title}_${it.id}_${section.songs.indexOf(it)}" }
-                    ) { song ->
+                        key = { idx, song -> "ytm_${secIdx}_${song.id}_$idx" }
+                    ) { _, song ->
                         YouTubeListItem(
                             item = song,
                             isActive = song.id == mediaMetadata?.id,
@@ -309,7 +368,9 @@ fun HistoryScreen(
                         )
                     }
                 }
-            } else {
+            }
+
+            if (historySource == HistorySource.LOCAL || historySource == HistorySource.ALL) {
                 filteredEvents.forEach { (dateAgo, dateEvents) ->
                     stickyHeader {
                         PixelHistorySectionHeader(
@@ -394,37 +455,90 @@ fun HistoryScreen(
                 }
             }
 
+            if (historySource == HistorySource.ALL && gaanSession.isSignedInAccount) {
+                val localIds = allEvents.mapTo(HashSet()) { it.song.id }
+                val cloudOnly = filteredCloudHistory.filter { it.id !in localIds }
+                if (cloudOnly.isNotEmpty()) {
+                    stickyHeader {
+                        PixelHistorySectionHeader(
+                            title = "GAAN Cloud (${cloudOnly.size})",
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    itemsIndexed(
+                        items = cloudOnly,
+                        key = { index, item -> "all_cloud_${item.id}_$index" }
+                    ) { index, track ->
+                        CloudHistoryRow(
+                            track = track,
+                            isActive = track.id == mediaMetadata?.id,
+                            onClick = {
+                                if (track.id == mediaMetadata?.id) {
+                                    playerConnection.togglePlayPause()
+                                } else {
+                                    playerConnection.playQueue(
+                                        ListQueue(
+                                            title = "GAAN Cloud History",
+                                            items = cloudOnly.map { it.toHistoryMediaMetadata().toMediaItem() },
+                                            startIndex = index
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
             item(key = "bottom_spacer_history") {
                 Spacer(modifier = Modifier.height(16.dp).animateItem())
             }
         }
 
         HideOnScrollFAB(
-            visible = if (historySource == HistorySource.REMOTE) {
-                filteredRemoteContent?.any { it.songs.isNotEmpty() } == true
-            } else {
-                allEvents.isNotEmpty()
+            visible = when (historySource) {
+                HistorySource.REMOTE -> filteredRemoteContent?.any { it.songs.isNotEmpty() } == true
+                HistorySource.CLOUD -> filteredCloudHistory.isNotEmpty()
+                HistorySource.LOCAL -> allEvents.isNotEmpty()
+                HistorySource.ALL -> allEvents.isNotEmpty() || filteredCloudHistory.isNotEmpty() || filteredRemoteContent?.any { it.songs.isNotEmpty() } == true
             },
             lazyListState = lazyListState,
             icon = R.drawable.shuffle,
             onClick = {
-                if (historySource == HistorySource.REMOTE && historyPage != null) {
-                    val songs = filteredRemoteContent?.flatMap { it.songs } ?: emptyList()
-                    if (songs.isNotEmpty()) {
-                        playerConnection.playQueue(
-                            ListQueue(
-                                title = context.getString(R.string.history),
-                                items = songs.map { it.toMediaItem() }.shuffled()
+                when (historySource) {
+                    HistorySource.REMOTE -> {
+                        val songs = filteredRemoteContent?.flatMap { it.songs } ?: emptyList()
+                        if (songs.isNotEmpty()) {
+                            playerConnection.playQueue(
+                                ListQueue(
+                                    title = context.getString(R.string.history),
+                                    items = songs.map { it.toMediaItem() }.shuffled()
+                                )
                             )
-                        )
+                        }
                     }
-                } else {
-                    playerConnection.playQueue(
-                        ListQueue(
-                            title = context.getString(R.string.history),
-                            items = allEvents.map { it.song.toMediaItem() }.shuffled()
-                        )
-                    )
+                    HistorySource.CLOUD -> {
+                        if (filteredCloudHistory.isNotEmpty()) {
+                            playerConnection.playQueue(
+                                ListQueue(
+                                    title = context.getString(R.string.history),
+                                    items = filteredCloudHistory.map { it.toHistoryMediaMetadata().toMediaItem() }.shuffled()
+                                )
+                            )
+                        }
+                    }
+                    else -> {
+                        val items = allEvents.map { it.song.toMediaItem() }
+                            .ifEmpty { filteredCloudHistory.map { it.toHistoryMediaMetadata().toMediaItem() } }
+                        if (items.isNotEmpty()) {
+                            playerConnection.playQueue(
+                                ListQueue(
+                                    title = context.getString(R.string.history),
+                                    items = items.shuffled()
+                                )
+                            )
+                        }
+                    }
                 }
             }
         )
@@ -528,6 +642,15 @@ fun HistoryScreen(
                 }
             } else if (!isSearching) {
                 IconButton(
+                    onClick = { viewModel.refreshAllHistory() },
+                    enabled = !isRefreshing,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.sync),
+                        contentDescription = "Refresh history"
+                    )
+                }
+                IconButton(
                     onClick = { isSearching = true }
                 ) {
                     Icon(
@@ -614,6 +737,82 @@ private fun PixelHistorySectionHeader(
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+private fun SyncedTrackRecord.toHistoryMediaMetadata(): MediaMetadata =
+    MediaMetadata(
+        id = id,
+        title = title,
+        artists = artist.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { MediaMetadata.Artist(id = null, name = it) },
+        duration = duration,
+        thumbnailUrl = thumb.ifBlank { null },
+        album = album?.let { MediaMetadata.Album(id = "album_$id", title = it) },
+        explicit = explicit,
+    )
+
+@Composable
+private fun CloudHistoryRow(
+    track: SyncedTrackRecord,
+    isActive: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = CutCornerShape(5.dp)
+    androidx.compose.foundation.layout.Row(
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .background(
+                if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                else MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f),
+                shape,
+            )
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                shape,
+            )
+            .combinedClickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        coil3.compose.AsyncImage(
+            model = track.thumb.ifBlank { null },
+            contentDescription = track.title,
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier
+                .size(48.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, shape),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            Text(
+                text = track.artist.ifBlank { "Cloud History" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+        }
+        if (track.duration > 0) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "%d:%02d".format(track.duration / 60, track.duration % 60),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

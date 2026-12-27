@@ -119,6 +119,18 @@
                 <data android:host="listen" />
             </intent-filter>
 
+            <!-- Supabase Google OAuth PKCE redirect -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data android:scheme="gaan" />
+                <data android:host="oauth" />
+                <data android:pathPrefix="/callback" />
+            </intent-filter>
+
             <!-- Gaan Share Links -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />

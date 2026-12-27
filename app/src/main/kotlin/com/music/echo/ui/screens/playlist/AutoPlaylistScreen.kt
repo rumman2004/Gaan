@@ -209,11 +209,11 @@ fun AutoPlaylistScreen(
     }
     
     LaunchedEffect(Unit) {
+        if (playlistType == PlaylistType.LIKE) {
+            viewModel.syncLikedSongs()
+        }
         if (ytmSync) {
             withContext(Dispatchers.IO) {
-                if (playlistType == PlaylistType.LIKE) {
-                    viewModel.syncLikedSongs()
-                }
                 if (playlistType == PlaylistType.UPLOADED) {
                     viewModel.syncUploadedSongs()
                 }

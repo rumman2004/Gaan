@@ -145,12 +145,17 @@ fun AppFloatingNavBar(
     ) {
         tabScreens.forEach { screen ->
             val isSelected = screen.route == selectedTabKey
+            val isSpotifyTab = screen == Screens.Spotify
             tab(
                 key = screen.route,
                 title = {
                     Text(
                         text = stringResource(screen.titleId),
-                        color = if (isSelected) selectedContentColor else unselectedContentColor,
+                        color = when {
+                            isSpotifyTab -> Color(0xFF1ED760)
+                            isSelected -> selectedContentColor
+                            else -> unselectedContentColor
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -161,7 +166,13 @@ fun AppFloatingNavBar(
                             if (isSelected) screen.iconIdActive else screen.iconIdInactive
                         ),
                         contentDescription = stringResource(screen.titleId),
-                        tint = if (isSelected) selectedContentColor else unselectedContentColor,
+                        tint = if (isSpotifyTab) {
+                            Color(0xFF1ED760).copy(alpha = if (isSelected) 1f else 0.90f)
+                        } else if (isSelected) {
+                            selectedContentColor
+                        } else {
+                            unselectedContentColor
+                        },
                     )
                 },
                 onClick = { onItemClick(screen, isSelected) },
