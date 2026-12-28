@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags:
       - 'v*'
+  schedule:
+    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       create_release:
@@ -140,21 +142,27 @@ jobs:
               done
           done
 
-          # Create a ZIP file containing the APK
-          if [ -f "app/build/outputs/apk/release-artifacts/Gaan.apk" ]; then
-              cd app/build/outputs/apk/release-artifacts
-              zip Gaan.zip Gaan.apk
-              cd ../../../../../
-          fi
+          # Create a ZIP containing all architecture-specific APKs
+          cd app/build/outputs/apk/release-artifacts
+          for apk in Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk; do
+              if [ ! -s "$apk" ]; then
+                  echo "::error::Expected APK missing: $apk"
+                  exit 1
+              fi
+          done
+          zip -q -j Gaan.zip Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk
+          cd ../../../../../
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Gaan-Universal
-          path: app/build/outputs/apk/release-artifacts/*.apk
+          path: |
+            app/build/outputs/apk/release-artifacts/*.apk
+            app/build/outputs/apk/release-artifacts/*.zip
 
       - name: Parse Release Info
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: |
           TITLE=$(head -n 1 RELEASE_INFO.md | sed 's/^# //')
           echo "RELEASE_TITLE=$TITLE" >> "$GITHUB_ENV"
