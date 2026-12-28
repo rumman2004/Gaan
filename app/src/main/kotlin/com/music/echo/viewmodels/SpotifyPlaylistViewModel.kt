@@ -66,7 +66,11 @@ class SpotifyPlaylistViewModel @Inject constructor(
     private val _resolvingIndex = MutableStateFlow<Int?>(null)
     val resolvingIndex: StateFlow<Int?> = _resolvingIndex.asStateFlow()
 
+    private val _isRetryingUnavailable = MutableStateFlow(false)
+    val isRetryingUnavailable: StateFlow<Boolean> = _isRetryingUnavailable.asStateFlow()
+
     private var matchingJob: Job? = null
+    private var retryJob: Job? = null
 
     init {
         load()
@@ -74,6 +78,8 @@ class SpotifyPlaylistViewModel @Inject constructor(
 
     fun load() {
         matchingJob?.cancel()
+        retryJob?.cancel()
+        _isRetryingUnavailable.value = false
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
@@ -124,6 +130,7 @@ class SpotifyPlaylistViewModel @Inject constructor(
     }
 
     fun retryUnavailable() {
+        if (_isRetryingUnavailable.value) return
         val current = _tracks.value
         val toRetry = current.filter { it.matchState is SpotifyTrackMatchState.Unavailable }
         if (toRetry.isEmpty()) return
@@ -134,11 +141,19 @@ class SpotifyPlaylistViewModel @Inject constructor(
         }
         _tracks.value = updated
 
-        matchingJob?.cancel()
-        matchingJob = viewModelScope.launch {
-            val tracksToMatch = toRetry.map { it.spotifyTrack }
-            repository.matchTracksConcurrently(tracksToMatch) { localIdx, resolved ->
-                updateTrackMatch(toRetry[localIdx].index, resolved)
+        retryJob?.cancel()
+        retryJob = viewModelScope.launch {
+            _isRetryingUnavailable.value = true
+            try {
+                val tracksToMatch = toRetry.map { it.spotifyTrack }
+                repository.matchTracksConcurrently(
+                    tracks = tracksToMatch,
+                    forceRefresh = true,
+                ) { localIdx, resolved ->
+                    updateTrackMatch(toRetry[localIdx].index, resolved)
+                }
+            } finally {
+                _isRetryingUnavailable.value = false
             }
         }
     }
@@ -203,10 +218,22 @@ class SpotifyPlaylistViewModel @Inject constructor(
             return
         }
 
-        // Priority on-demand resolve so the user can play immediately without waiting for the whole playlist
+        // Priority on-demand resolve so the user can play (or retry an Unavailable track) immediately
         viewModelScope.launch {
+            val wasUnavailable = clicked.matchState is SpotifyTrackMatchState.Unavailable
+            if (wasUnavailable) {
+                val current = _tracks.value.toMutableList()
+                if (index in current.indices) {
+                    current[index] = current[index].copy(matchState = SpotifyTrackMatchState.Matching)
+                    _tracks.value = current
+                }
+            }
             _resolvingIndex.value = index
-            val resolved = repository.matchTrack(clicked.spotifyTrack)
+            val resolved = repository.matchTrack(
+                track = clicked.spotifyTrack,
+                forceRefresh = wasUnavailable,
+                persistImmediately = true,
+            )
             _resolvingIndex.value = null
             updateTrackMatch(index, resolved)
             if (resolved != null) {

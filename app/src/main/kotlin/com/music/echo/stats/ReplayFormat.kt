@@ -150,9 +150,15 @@ object ReplayFormat {
         }
     }
 
+    private val invisibleCharsRegex = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+
+    fun cleanArtistName(name: String): String =
+        name.replace(invisibleCharsRegex, "").trim()
+
     fun creditNames(line: String): List<String> {
-        val names = line.split(creditSplit).map { it.trim() }.filter { it.isNotEmpty() }
-        return names.ifEmpty { listOf(line.trim()).filter { it.isNotEmpty() } }
+        val cleaned = cleanArtistName(line)
+        val names = cleaned.split(creditSplit).map { cleanArtistName(it) }.filter { it.isNotEmpty() }
+        return names.ifEmpty { listOf(cleaned).filter { it.isNotEmpty() } }
     }
 
     fun creditArtists(lines: List<ReplayUiArtist>, knownWholeNames: Set<String> = emptySet()): List<ReplayUiArtist> {

@@ -150,14 +150,24 @@ class HomeViewModel @Inject constructor(
     val homePage = MutableStateFlow<HomePage?>(null)
     val explorePage = MutableStateFlow<ExplorePage?>(null)
     val communityPlaylists = MutableStateFlow<List<CommunityPlaylistItem>?>(null)
+    val trendingCharts = MutableStateFlow<List<SongItem>>(emptyList())
+    val personalizedNewReleases = MutableStateFlow<List<AlbumItem>>(emptyList())
     val selectedChip = MutableStateFlow<HomePage.Chip?>(null)
     private val previousHomePage = MutableStateFlow<HomePage?>(null)
 
     val aiRecommendedPlaylist = database.playlistsByNameAsc()
-        .map { playlists -> playlists.find { it.playlist.name == "Recommended by AI" } }
-        .flatMapLatest { playlist -> 
+        .map { playlists ->
+            playlists
+                .filter { it.playlist.name == "Recommended by AI" }
+                .sortedWith(
+                    compareByDescending<Playlist> { it.songCount }
+                        .thenByDescending { it.playlist.lastUpdateTime ?: it.playlist.createdAt }
+                )
+                .firstOrNull()
+        }
+        .flatMapLatest { playlist ->
             if (playlist != null && playlist.songCount > 0) {
-                database.playlistSongs(playlist.playlist.id).map { playlistSongs -> 
+                database.playlistSongs(playlist.playlist.id).map { playlistSongs ->
                     playlist to playlistSongs.map { it.song }
                 }
             } else {
@@ -607,10 +617,29 @@ class HomeViewModel @Inject constructor(
             }
             launch(Dispatchers.IO) {
                 YouTube.explore().onSuccess { page ->
+                    val filteredReleases = page.newReleaseAlbums.filterExplicit(hideExplicit)
                     explorePage.value = page.copy(
-                        newReleaseAlbums = page.newReleaseAlbums.filterExplicit(hideExplicit)
+                        newReleaseAlbums = filteredReleases
                     )
                 }.onFailure { reportException(it) }
+            }
+            launch(Dispatchers.IO) {
+                YouTube.getChartsPage().onSuccess { charts ->
+                    val chartSongs = charts.sections
+                        .flatMap { it.items }
+                        .filterIsInstance<SongItem>()
+                        .filterExplicit(hideExplicit)
+                        .filterVideoSongs(hideVideoSongs)
+                        .filterYoutubeShorts(hideYoutubeShorts)
+                        .distinctBy { it.id }
+                        .take(12)
+                    if (chartSongs.isNotEmpty()) {
+                        trendingCharts.value = chartSongs
+                    }
+                }.onFailure { reportException(it) }
+            }
+            launch(Dispatchers.IO) {
+                loadPersonalizedNewReleases(hideExplicit)
             }
             if (YouTube.cookie != null) {
                 
@@ -618,8 +647,78 @@ class HomeViewModel @Inject constructor(
         }
 
         
+        // Recompute personalized New Releases after explore + similar + home sections complete
+        loadPersonalizedNewReleases(hideExplicit)
+
         allYtItems.value = similarRecommendations.value?.flatMap { it.items }.orEmpty() +
                 homePage.value?.sections?.flatMap { it.items }.orEmpty()
+    }
+
+    private suspend fun loadPersonalizedNewReleases(hideExplicit: Boolean) {
+        val thirtyDaysAgo = System.currentTimeMillis() - 86400000L * 30
+        val topArtists = database.mostPlayedArtists(thirtyDaysAgo, limit = 12).first()
+        val recentEventArtists = database.events().first().take(30).flatMap { it.song.artists }
+        val likedArtists = database.likedSongsByCreateDateAsc().first().take(30).flatMap { it.artists }
+
+        val affinityArtistIds = buildSet {
+            topArtists.forEach { add(it.id) }
+            recentEventArtists.forEach { add(it.id) }
+            likedArtists.forEach { add(it.id) }
+        }
+        val affinityArtistNames = buildSet {
+            topArtists.forEach { add(it.artist.name.trim().lowercase()) }
+            recentEventArtists.forEach { add(it.name.trim().lowercase()) }
+            likedArtists.forEach { add(it.name.trim().lowercase()) }
+        }
+
+        // Fetch fresh albums/singles directly from top listened YouTube artists
+        val artistReleaseCandidates = java.util.Collections.synchronizedList(mutableListOf<AlbumItem>())
+        coroutineScope {
+            topArtists.filter { it.artist.isYouTubeArtist }.take(4).map { artist ->
+                launch(Dispatchers.IO) {
+                    YouTube.artist(artist.id).onSuccess { page ->
+                        page.sections.forEach { sec ->
+                            val titleLower = sec.title.lowercase()
+                            if ("album" in titleLower || "single" in titleLower || "release" in titleLower || "ep" in titleLower) {
+                                sec.items.filterIsInstance<AlbumItem>().take(4).forEach { album ->
+                                    artistReleaseCandidates.add(album)
+                                }
+                            }
+                        }
+                    }
+                }
+            }.forEach { it.join() }
+        }
+
+        val similarAlbums = similarRecommendations.value.orEmpty()
+            .flatMap { it.items }
+            .filterIsInstance<AlbumItem>()
+        val homeAlbums = homePage.value?.sections.orEmpty()
+            .flatMap { it.items }
+            .filterIsInstance<AlbumItem>()
+        val exploreAlbums = explorePage.value?.newReleaseAlbums.orEmpty()
+
+        val allCandidates = (artistReleaseCandidates + similarAlbums + homeAlbums + exploreAlbums)
+            .filterExplicit(hideExplicit)
+            .filter { it.thumbnail.isNotBlank() }
+            .distinctBy { it.id }
+
+        val ranked = allCandidates.sortedWith(
+            compareByDescending<AlbumItem> { album ->
+                val matchesArtistId = album.artists?.any { it.id != null && it.id in affinityArtistIds } == true
+                val matchesArtistName = album.artists?.any { it.name.trim().lowercase() in affinityArtistNames } == true
+                val isFromSeedArtist = album in artistReleaseCandidates
+                var score = 0
+                if (matchesArtistId || matchesArtistName) score += 100
+                if (isFromSeedArtist) score += 60
+                if ((album.year ?: 0) >= 2025) score += 25
+                score
+            }.thenByDescending { it.year ?: 0 }
+        ).distinctBy { "${it.title.trim().lowercase()}::${it.artists?.firstOrNull()?.name?.trim()?.lowercase().orEmpty()}" }
+
+        if (ranked.isNotEmpty()) {
+            personalizedNewReleases.value = ranked.take(16)
+        }
     }
 
     private suspend fun load() {
@@ -657,8 +756,8 @@ class HomeViewModel @Inject constructor(
         if (!aiInFlight.compareAndSet(false, true)) return
         try {
             val existing = aiRecommendedPlaylist.value
-            val isStale = existing == null || existing.second.isEmpty() || existing.first.playlist.lastUpdateTime?.let {
-                java.time.Duration.between(it, java.time.LocalDateTime.now()).toHours() >= 6
+            val isStale = existing == null || existing.second.size < 6 || existing.first.playlist.lastUpdateTime?.let {
+                java.time.Duration.between(it, java.time.LocalDateTime.now()).toHours() >= 4
             } ?: true
             if (!force && !isStale) return
 
@@ -666,6 +765,9 @@ class HomeViewModel @Inject constructor(
             isGeneratingAi.value = true
             runCatching {
                 AiRecommendationHelper.generateRecommendations(context)
+                if (supabaseAuthManager.session.value.isSignedInAccount) {
+                    supabaseSyncRepository.syncNow()
+                }
             }
         } finally {
             isGeneratingAi.value = false

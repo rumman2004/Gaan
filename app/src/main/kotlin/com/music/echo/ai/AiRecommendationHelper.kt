@@ -117,38 +117,42 @@ object AiRecommendationHelper {
             suggestions = queryConfiguredDirectProvider(context, "$systemPrompt\n\n$userPrompt", onLog)
         }
 
-        if (suggestions.isEmpty()) {
-            onLog?.invoke("No AI recommendations returned.")
-            return@withContext
-        }
-
-        // 3. Resolve with InnerTube (YouTube Music) concurrently
-        onLog?.invoke("Found ${suggestions.size} songs. Searching YouTube Music...")
-        val semaphore = Semaphore(4)
-        val resolvedSongs = coroutineScope {
-            suggestions.mapIndexed { idx, item ->
-                async {
-                    semaphore.withPermit {
-                        onLog?.invoke("Searching [${idx + 1}/${suggestions.size}]: ${item.title} - ${item.artist}")
-                        val query = "${item.title} ${item.artist}".trim()
-                        val result = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG).getOrNull()
-                        result?.items?.firstOrNull() as? SongItem
+        // 3. Resolve with InnerTube (YouTube Music) concurrently, or fall back to taste-based related picks
+        val resolvedSongs: List<SongItem> = if (suggestions.isNotEmpty()) {
+            onLog?.invoke("Found ${suggestions.size} songs. Searching YouTube Music...")
+            val semaphore = Semaphore(4)
+            coroutineScope {
+                suggestions.mapIndexed { idx, item ->
+                    async {
+                        semaphore.withPermit {
+                            onLog?.invoke("Searching [${idx + 1}/${suggestions.size}]: ${item.title} - ${item.artist}")
+                            val query = "${item.title} ${item.artist}".trim()
+                            val result = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG).getOrNull()
+                            result?.items?.firstOrNull() as? SongItem
+                        }
                     }
-                }
-            }.awaitAll().filterNotNull().distinctBy { it.id }
+                }.awaitAll().filterNotNull().distinctBy { it.id }
+            }
+        } else {
+            onLog?.invoke("Building personalized picks from your listening taste...")
+            resolveFallbackFromSeeds(combined, recentEvents)
         }
 
         if (resolvedSongs.isEmpty()) {
-            onLog?.invoke("Failed to find any of the suggested songs.")
+            onLog?.invoke("Failed to find any recommended songs.")
             return@withContext
         }
 
-        // 4. Update local "Recommended by AI" playlist
-        onLog?.invoke("Updating playlist...")
+        // 4. Automatically update the "Recommended by AI" playlist (reusing existing one cleanly)
+        onLog?.invoke("Updating \"Recommended by AI\" playlist...")
         val now = LocalDateTime.now()
-        var playlist = database.searchPlaylists(PLAYLIST_NAME).firstOrNull()
-            ?.find { it.playlist.name == PLAYLIST_NAME }
-            ?.playlist
+        val matchingPlaylists = database.searchPlaylists(PLAYLIST_NAME).firstOrNull()
+            ?.filter { it.playlist.name == PLAYLIST_NAME }
+            .orEmpty()
+        var playlist = matchingPlaylists
+            .sortedWith(compareByDescending<iad1tya.echo.music.db.entities.Playlist> { it.songCount }
+                .thenByDescending { it.playlist.lastUpdateTime ?: it.playlist.createdAt })
+            .firstOrNull()?.playlist
 
         database.withTransaction {
             if (playlist == null) {
@@ -171,7 +175,26 @@ object AiRecommendationHelper {
             }
         }
 
-        onLog?.invoke("Done!")
+        onLog?.invoke("Done! Added ${resolvedSongs.size} AI picks to \"$PLAYLIST_NAME\".")
+    }
+
+    private suspend fun resolveFallbackFromSeeds(
+        seeds: List<Song>,
+        avoidRecent: List<Song>,
+    ): List<SongItem> = coroutineScope {
+        val avoidIds = avoidRecent.mapTo(HashSet()) { it.song.id }
+        val picked = java.util.Collections.synchronizedList(mutableListOf<SongItem>())
+        val seedSubset = seeds.shuffled().take(4)
+        seedSubset.map { seed ->
+            async(Dispatchers.IO) {
+                val ep = YouTube.next(com.music.innertube.models.WatchEndpoint(videoId = seed.id))
+                    .getOrNull()?.relatedEndpoint ?: return@async
+                YouTube.related(ep).onSuccess { page ->
+                    page.songs.filter { it.id !in avoidIds }.take(6).forEach { picked.add(it) }
+                }
+            }
+        }.awaitAll()
+        picked.distinctBy { it.id }.shuffled().take(16)
     }
 
     private suspend fun queryConfiguredDirectProvider(

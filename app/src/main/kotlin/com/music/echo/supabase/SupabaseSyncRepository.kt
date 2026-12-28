@@ -116,6 +116,12 @@ class SupabaseSyncRepository @Inject constructor(
     private val _cloudReplayBuckets = MutableStateFlow<List<ReplayBucket>>(emptyList())
     val cloudReplayBuckets: StateFlow<List<ReplayBucket>> = _cloudReplayBuckets.asStateFlow()
 
+    private val _syncedReplayDays = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val syncedReplayDays: StateFlow<Map<String, Long>> = _syncedReplayDays.asStateFlow()
+
+    private val _syncedReplayHours = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val syncedReplayHours: StateFlow<Map<String, Long>> = _syncedReplayHours.asStateFlow()
+
     fun startAutoSync() {
         if (observerStarted) return
         observerStarted = true
@@ -248,6 +254,7 @@ class SupabaseSyncRepository @Inject constructor(
 
                     // Read current local state from Room (all user playlists including unbookmarked old local ones)
                     val localData = readLocalSyncableState(nowMs)
+                    val localReplayData = buildLocalReplayMonthMap()
 
                     // Only record deletions if we're continuing the SAME account on v2+ canonical key snapshots
                     val isLegacySnapshotUpgrade = isSameUser && prevSnapshot.snapshotVersion < 2
@@ -270,12 +277,24 @@ class SupabaseSyncRepository @Inject constructor(
 
                     val remoteReplayState = remoteReplayRow?.payload?.get("state") as? JsonObject
                     val remoteBuckets = parseReplayBuckets(remoteReplayState)
-                    val mergedReplay = mergeReplayBuckets(remoteBuckets, localData.history)
+                    val replayMergeResult = mergeReplayBuckets(
+                        remoteBuckets = remoteBuckets,
+                        localHistory = localData.history,
+                        localByMonth = localReplayData,
+                        prevSyncedDays = if (isSameUser) prevSnapshot.syncedReplayDays else emptyMap(),
+                        prevSyncedHours = if (isSameUser) prevSnapshot.syncedReplayHours else emptyMap(),
+                        prevSyncedTracks = if (isSameUser) prevSnapshot.syncedReplayTrackMs else emptyMap(),
+                        prevSyncedArtists = if (isSameUser) prevSnapshot.syncedReplayArtistMs else emptyMap(),
+                        prevSyncedAlbums = if (isSameUser) prevSnapshot.syncedReplayAlbumMs else emptyMap(),
+                    )
+                    val mergedReplay = replayMergeResult.buckets
                     val aggregatedReplay = aggregateReplayTracks(mergedReplay)
 
                     _cloudLiked.value = merged.liked
                     _cloudReplayTracks.value = aggregatedReplay
                     _cloudReplayBuckets.value = parseTypedReplayBuckets(mergedReplay)
+                    _syncedReplayDays.value = replayMergeResult.syncedDays
+                    _syncedReplayHours.value = replayMergeResult.syncedHours
 
                     val seenCloudHistory = HashSet<String>()
                     val combinedCloudHistory = ArrayList<SyncedTrackRecord>()
@@ -355,13 +374,18 @@ class SupabaseSyncRepository @Inject constructor(
                     lastRemoteReplayUpdatedAt = nextReplayUpdatedAt
 
                     val updatedSnapshot = LocalSyncSnapshot(
-                        snapshotVersion = 2,
+                        snapshotVersion = 3,
                         lastUserId = userId,
                         likedIds = merged.liked.map { it.id }.toSet(),
                         historyIds = merged.history.map { it.id }.toSet(),
                         playlistIds = merged.playlists.map { it.id }.toSet(),
                         playlistTrackIds = merged.playlists.associate { p -> p.id to p.tracks.map { it.id }.toSet() },
                         deletionSync = merged.deletionSync,
+                        syncedReplayDays = replayMergeResult.syncedDays,
+                        syncedReplayHours = replayMergeResult.syncedHours,
+                        syncedReplayTrackMs = replayMergeResult.syncedTracks,
+                        syncedReplayArtistMs = replayMergeResult.syncedArtists,
+                        syncedReplayAlbumMs = replayMergeResult.syncedAlbums,
                     )
                     saveSnapshot(updatedSnapshot)
 
@@ -1138,56 +1162,285 @@ class SupabaseSyncRepository @Inject constructor(
         return arr.mapNotNull { it as? JsonObject }
     }
 
+    private data class LocalMonthAccum(
+        val days: MutableMap<String, Long> = linkedMapOf(),
+        val hours: LongArray = LongArray(24),
+        val tracks: MutableMap<String, ReplayTrackRecord> = linkedMapOf(),
+        val artists: MutableMap<String, ReplayNameRecord> = linkedMapOf(),
+        val albums: MutableMap<String, ReplayNameRecord> = linkedMapOf(),
+    )
+
+    private data class ReplayMergeOutput(
+        val buckets: List<JsonObject>,
+        val syncedDays: Map<String, Long>,
+        val syncedHours: Map<String, Long>,
+        val syncedTracks: Map<String, Long>,
+        val syncedArtists: Map<String, Long>,
+        val syncedAlbums: Map<String, Long>,
+    )
+
+    private suspend fun buildLocalReplayMonthMap(): Map<String, LocalMonthAccum> {
+        val allEvents = database.events().first()
+        if (allEvents.isEmpty()) return emptyMap()
+
+        val tsCounts = allEvents.groupingBy { it.event.timestamp.withNano(0) }.eachCount()
+        val liveEvents = allEvents.filter { ev ->
+            val song = ev.song
+            if (song.song.isLocal || song.song.id.startsWith("local:")) return@filter false
+            val batchCluster = (tsCounts[ev.event.timestamp.withNano(0)] ?: 0) >= 3
+            !batchCluster && ev.event.playTime in 1L..900_000L
+        }
+
+        val ymFmt = DateTimeFormatter.ofPattern("yyyy-MM")
+        val isoFmt = DateTimeFormatter.ISO_LOCAL_DATE
+        val byMonth = linkedMapOf<String, LocalMonthAccum>()
+
+        for (ev in liveEvents) {
+            val s = ev.song
+            val ts = ev.event.timestamp
+            val month = ts.format(ymFmt)
+            val dayStr = ts.toLocalDate().format(isoFmt)
+            val hour = ts.hour.coerceIn(0, 23)
+            val playMs = ev.event.playTime.coerceAtLeast(30_000L)
+            val lastAt = ts.toEpochMillis()
+
+            val acc = byMonth.getOrPut(month) { LocalMonthAccum() }
+            acc.days[dayStr] = (acc.days[dayStr] ?: 0L) + playMs
+            acc.hours[hour] += playMs
+
+            val artistLine = s.artists.joinToString(", ") { it.name }
+            val thumb = sanitizeHttpsUrl(s.song.thumbnailUrl.orEmpty())
+
+            val prevTrack = acc.tracks[s.id]
+            acc.tracks[s.id] = if (prevTrack == null) {
+                ReplayTrackRecord(
+                    id = s.id,
+                    title = s.song.title,
+                    artist = artistLine,
+                    thumb = thumb,
+                    ms = playMs,
+                    plays = 1L,
+                    lastAt = lastAt,
+                )
+            } else {
+                prevTrack.copy(
+                    thumb = prevTrack.thumb.ifBlank { thumb },
+                    ms = prevTrack.ms + playMs,
+                    plays = prevTrack.plays + 1L,
+                    lastAt = maxOf(prevTrack.lastAt, lastAt),
+                )
+            }
+
+            for (ar in s.artists) {
+                val ak = ar.name.trim().lowercase()
+                if (ak.isBlank()) continue
+                val arThumb = ar.thumbnailUrl?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() }
+                val prevA = acc.artists[ak]
+                acc.artists[ak] = if (prevA == null) {
+                    ReplayNameRecord(name = ar.name.trim(), thumb = arThumb, ms = playMs, plays = 1L)
+                } else {
+                    prevA.copy(
+                        thumb = prevA.thumb ?: arThumb,
+                        ms = prevA.ms + playMs,
+                        plays = prevA.plays + 1L,
+                    )
+                }
+            }
+
+            val albumTitle = (s.album?.title ?: s.song.albumName)?.trim()
+            if (!albumTitle.isNullOrBlank()) {
+                val alk = "${albumTitle.lowercase()}|${artistLine.lowercase()}"
+                val alThumb = (s.album?.thumbnailUrl ?: s.song.thumbnailUrl)?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() }
+                val prevAl = acc.albums[alk]
+                acc.albums[alk] = if (prevAl == null) {
+                    ReplayNameRecord(
+                        name = albumTitle,
+                        artist = artistLine.ifBlank { null },
+                        thumb = alThumb,
+                        ms = playMs,
+                        plays = 1L,
+                    )
+                } else {
+                    prevAl.copy(
+                        thumb = prevAl.thumb ?: alThumb,
+                        ms = prevAl.ms + playMs,
+                        plays = prevAl.plays + 1L,
+                    )
+                }
+            }
+        }
+
+        return byMonth
+    }
+
     private fun mergeReplayBuckets(
         remoteBuckets: List<JsonObject>,
         localHistory: List<SyncedTrackRecord>,
-    ): List<JsonObject> {
+        localByMonth: Map<String, LocalMonthAccum>,
+        prevSyncedDays: Map<String, Long>,
+        prevSyncedHours: Map<String, Long>,
+        prevSyncedTracks: Map<String, Long>,
+        prevSyncedArtists: Map<String, Long>,
+        prevSyncedAlbums: Map<String, Long>,
+    ): ReplayMergeOutput {
         val byMonth = linkedMapOf<String, JsonObject>()
         for (bucket in remoteBuckets) {
             val month = bucket.str("month") ?: continue
             byMonth[month] = bucket
         }
 
-        if (localHistory.isEmpty()) return byMonth.values.toList()
-
         val currentMonth = DateTimeFormatter.ofPattern("yyyy-MM").format(LocalDateTime.now())
-        val existingBucket = byMonth[currentMonth]
-        val existingTracks = (existingBucket?.get("tracks") as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+        val allMonths = (byMonth.keys + localByMonth.keys + setOfNotNull(if (localHistory.isNotEmpty()) currentMonth else null))
+            .distinct()
+            .sorted()
 
-        for (track in localHistory) {
-            val prev = existingTracks[track.id] as? JsonObject
-            val prevMs = prev?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
-            val prevPlays = prev?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
-            val prevLastAt = prev?.get("lastAt")?.jsonPrimitive?.longOrNull ?: 0L
-            val addedMs = maxOf(prevMs, (track.duration.coerceAtLeast(30)) * 1000L)
-            val addedPlays = maxOf(prevPlays, 1L)
-            val lastAt = maxOf(prevLastAt, track.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+        val nextSyncedDays = linkedMapOf<String, Long>()
+        val nextSyncedHours = linkedMapOf<String, Long>()
+        val nextSyncedTracks = linkedMapOf<String, Long>()
+        val nextSyncedArtists = linkedMapOf<String, Long>()
+        val nextSyncedAlbums = linkedMapOf<String, Long>()
 
-            existingTracks[track.id] = buildJsonObject {
-                put("title", track.title)
-                put("artist", track.artist)
-                put("thumb", sanitizeHttpsUrl(track.thumb))
-                put("ms", addedMs)
-                put("plays", addedPlays)
-                put("lastAt", lastAt)
+        val resultBuckets = ArrayList<JsonObject>(allMonths.size)
+
+        for (month in allMonths) {
+            val existingBucket = byMonth[month]
+            val localAcc = localByMonth[month]
+
+            val mergedDays = mutableMapOf<String, Long>()
+            (existingBucket?.get("days") as? JsonObject)?.forEach { (d, el) ->
+                val ms = (el as? JsonPrimitive)?.longOrNull ?: 0L
+                if (ms > 0L) mergedDays[d] = ms
+            }
+            localAcc?.days?.forEach { (d, localMs) ->
+                val prevSynced = prevSyncedDays[d] ?: 0L
+                val delta = (localMs - prevSynced).coerceAtLeast(0L)
+                val combined = (mergedDays[d] ?: 0L) + delta
+                if (combined > 0L) mergedDays[d] = combined
+                nextSyncedDays[d] = localMs
+            }
+
+            val existingHours = (existingBucket?.get("hours") as? JsonArray)?.map {
+                (it as? JsonPrimitive)?.longOrNull ?: 0L
+            }.orEmpty()
+            val mergedHours = LongArray(24) { idx -> existingHours.getOrNull(idx) ?: 0L }
+            if (localAcc != null) {
+                for (h in 0 until 24) {
+                    val hKey = "$month:$h"
+                    val localMs = localAcc.hours[h]
+                    if (localMs > 0L) {
+                        val prevSynced = prevSyncedHours[hKey] ?: 0L
+                        val delta = (localMs - prevSynced).coerceAtLeast(0L)
+                        mergedHours[h] += delta
+                        nextSyncedHours[hKey] = localMs
+                    }
+                }
+            }
+
+            val mergedTracks = (existingBucket?.get("tracks") as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            localAcc?.tracks?.forEach { (tid, rec) ->
+                val tKey = "$month|$tid"
+                val prevSynced = prevSyncedTracks[tKey] ?: 0L
+                val deltaMs = (rec.ms - prevSynced).coerceAtLeast(0L)
+                val prevObj = mergedTracks[tid] as? JsonObject
+                val prevMs = prevObj?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
+                val prevPlays = prevObj?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
+                val prevLastAt = prevObj?.get("lastAt")?.jsonPrimitive?.longOrNull ?: 0L
+                val mergedMs = prevMs + deltaMs
+                val mergedPlays = if (prevObj == null) rec.plays else maxOf(prevPlays, rec.plays)
+                mergedTracks[tid] = buildJsonObject {
+                    put("title", rec.title)
+                    put("artist", rec.artist)
+                    put("thumb", rec.thumb.ifBlank { sanitizeHttpsUrl(prevObj?.str("thumb").orEmpty()) })
+                    put("ms", mergedMs)
+                    put("plays", mergedPlays)
+                    put("lastAt", maxOf(prevLastAt, rec.lastAt))
+                }
+                nextSyncedTracks[tKey] = rec.ms
+            }
+
+            if (month == currentMonth) {
+                for (track in localHistory) {
+                    if (localAcc?.tracks?.containsKey(track.id) == true) continue
+                    val prev = mergedTracks[track.id] as? JsonObject
+                    val prevMs = prev?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
+                    val prevPlays = prev?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
+                    val prevLastAt = prev?.get("lastAt")?.jsonPrimitive?.longOrNull ?: 0L
+                    val addedMs = maxOf(prevMs, (track.duration.coerceAtLeast(30)) * 1000L)
+                    val addedPlays = maxOf(prevPlays, 1L)
+                    val lastAt = maxOf(prevLastAt, track.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis())
+
+                    mergedTracks[track.id] = buildJsonObject {
+                        put("title", track.title)
+                        put("artist", track.artist)
+                        put("thumb", sanitizeHttpsUrl(track.thumb))
+                        put("ms", addedMs)
+                        put("plays", addedPlays)
+                        put("lastAt", lastAt)
+                    }
+                }
+            }
+
+            val mergedArtists = (existingBucket?.get("artists") as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            localAcc?.artists?.forEach { (ak, rec) ->
+                val aKey = "$month|$ak"
+                val prevSynced = prevSyncedArtists[aKey] ?: 0L
+                val deltaMs = (rec.ms - prevSynced).coerceAtLeast(0L)
+                val prevObj = mergedArtists[ak] as? JsonObject
+                val prevMs = prevObj?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
+                val prevPlays = prevObj?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
+                mergedArtists[ak] = buildJsonObject {
+                    put("name", prevObj?.str("name") ?: rec.name)
+                    val bestThumb = prevObj?.str("thumb")?.takeIf { it.isNotBlank() } ?: rec.thumb
+                    if (!bestThumb.isNullOrBlank()) put("thumb", bestThumb)
+                    put("ms", prevMs + deltaMs)
+                    put("plays", if (prevObj == null) rec.plays else maxOf(prevPlays, rec.plays))
+                }
+                nextSyncedArtists[aKey] = rec.ms
+            }
+
+            val mergedAlbums = (existingBucket?.get("albums") as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            localAcc?.albums?.forEach { (alk, rec) ->
+                val alKey = "$month|$alk"
+                val prevSynced = prevSyncedAlbums[alKey] ?: 0L
+                val deltaMs = (rec.ms - prevSynced).coerceAtLeast(0L)
+                val prevObj = mergedAlbums[alk] as? JsonObject
+                val prevMs = prevObj?.get("ms")?.jsonPrimitive?.longOrNull ?: 0L
+                val prevPlays = prevObj?.get("plays")?.jsonPrimitive?.longOrNull ?: 0L
+                mergedAlbums[alk] = buildJsonObject {
+                    put("name", prevObj?.str("name") ?: rec.name)
+                    val artistVal = prevObj?.str("artist") ?: rec.artist
+                    if (!artistVal.isNullOrBlank()) put("artist", artistVal)
+                    val bestThumb = prevObj?.str("thumb")?.takeIf { it.isNotBlank() } ?: rec.thumb
+                    if (!bestThumb.isNullOrBlank()) put("thumb", bestThumb)
+                    put("ms", prevMs + deltaMs)
+                    put("plays", if (prevObj == null) rec.plays else maxOf(prevPlays, rec.plays))
+                }
+                nextSyncedAlbums[alKey] = rec.ms
+            }
+
+            resultBuckets += buildJsonObject {
+                existingBucket?.forEach { (k, v) ->
+                    if (k !in setOf("month", "tracks", "artists", "albums", "hours", "days")) put(k, v)
+                }
+                put("month", month)
+                put("tracks", JsonObject(mergedTracks))
+                put("artists", JsonObject(mergedArtists))
+                put("albums", JsonObject(mergedAlbums))
+                put("hours", buildJsonArray { mergedHours.forEach { add(JsonPrimitive(it)) } })
+                put("days", buildJsonObject {
+                    mergedDays.entries.sortedBy { it.key }.forEach { (d, ms) -> put(d, ms) }
+                })
             }
         }
 
-        val updatedBucket = buildJsonObject {
-            existingBucket?.forEach { (k, v) ->
-                if (k != "month" && k != "tracks") put(k, v)
-            }
-            put("month", currentMonth)
-            put("tracks", JsonObject(existingTracks))
-            if (existingBucket?.get("artists") == null) put("artists", buildJsonObject {})
-            if (existingBucket?.get("albums") == null) put("albums", buildJsonObject {})
-            if (existingBucket?.get("hours") == null) {
-                put("hours", buildJsonArray { repeat(24) { add(JsonPrimitive(0)) } })
-            }
-            if (existingBucket?.get("days") == null) put("days", buildJsonObject {})
-        }
-        byMonth[currentMonth] = updatedBucket
-        return byMonth.values.toList()
+        return ReplayMergeOutput(
+            buckets = resultBuckets,
+            syncedDays = nextSyncedDays,
+            syncedHours = nextSyncedHours,
+            syncedTracks = nextSyncedTracks,
+            syncedArtists = nextSyncedArtists,
+            syncedAlbums = nextSyncedAlbums,
+        )
     }
 
     private fun aggregateReplayTracks(buckets: List<JsonObject>): List<ReplayTrackRecord> {
@@ -1407,6 +1660,14 @@ class SupabaseSyncRepository @Inject constructor(
         for ((id, m) in mAgg) {
             val r = rAgg[id] ?: return true
             if (m.ms != r.ms || m.plays != r.plays) return true
+        }
+        val rTyped = parseTypedReplayBuckets(remoteBuckets).associateBy { it.month }
+        val mTyped = parseTypedReplayBuckets(mergedBuckets).associateBy { it.month }
+        if (rTyped.keys != mTyped.keys) return true
+        for ((month, mb) in mTyped) {
+            val rb = rTyped[month] ?: return true
+            if (mb.days != rb.days || mb.hours != rb.hours) return true
+            if (mb.artists.size != rb.artists.size || mb.albums.size != rb.albums.size) return true
         }
         return false
     }

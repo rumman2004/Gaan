@@ -17,7 +17,10 @@ import android.text.TextPaint
 import android.text.TextUtils
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.drawable.toBitmap
+import iad1tya.echo.music.R
 import iad1tya.echo.music.utils.ComposeToImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -48,12 +51,23 @@ object ReplayStoryCardExporter {
         val labelDeferred = async { ReplayFormat.loadBitmap(context, labelThumb, 480) }
         val sleeveDeferred = async { ReplayFormat.loadBitmap(context, sleeveThumb, 520) }
         val songBmpsDeferred = topSongs.map { s -> async { ReplayFormat.loadBitmap(context, s.thumb, 180) } }
-        val artistBmpsDeferred = topArtists.map { a -> async { ReplayFormat.loadBitmap(context, a.thumb, 180) } }
+        val artistBmpsDeferred = topArtists.map { a ->
+            val fallbackThumb = a.thumb?.takeIf { it.isNotBlank() } ?: summary.songs.firstOrNull { s ->
+                ReplayFormat.creditNames(s.artist).any { it.equals(a.name, ignoreCase = true) }
+            }?.thumb
+            async { ReplayFormat.loadBitmap(context, fallbackThumb, 180) }
+        }
 
         val labelBmp = labelDeferred.await()
         val sleeveBmp = sleeveDeferred.await()
         val songBmps = songBmpsDeferred.awaitAll()
         val artistBmps = artistBmpsDeferred.awaitAll()
+        val brandLogoBmp = runCatching {
+            ContextCompat.getDrawable(context, R.drawable.gaan_transparent_logo)?.toBitmap()
+        }.getOrNull()
+        val brandWordmarkBmp = runCatching {
+            ContextCompat.getDrawable(context, R.drawable.gaan_wordmark)?.toBitmap()
+        }.getOrNull()
 
         withContext(Dispatchers.Default) {
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -88,14 +102,44 @@ object ReplayStoryCardExporter {
             )
             canvas.drawCircle(w * 0.5f, h * 0.26f, 620f, glowPaint)
 
-            // Header row: Brand left, REPLAY + Period right
-            val brandPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE
-                textSize = 42f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                letterSpacing = 0.08f
+            // Header row: Brand logo + wordmark left, REPLAY + Period right
+            val headerCenterY = 118f
+            val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            var brandTextStartX = 72f
+            if (brandLogoBmp != null && brandLogoBmp.width > 0 && brandLogoBmp.height > 0) {
+                val logoBox = 72f
+                val aspect = brandLogoBmp.width.toFloat() / brandLogoBmp.height.toFloat()
+                val drawW = if (aspect >= 1f) logoBox else logoBox * aspect
+                val drawH = if (aspect >= 1f) logoBox / aspect else logoBox
+                val logoRect = RectF(
+                    72f,
+                    headerCenterY - drawH / 2f,
+                    72f + drawW,
+                    headerCenterY + drawH / 2f,
+                )
+                canvas.drawBitmap(brandLogoBmp, null, logoRect, logoPaint)
+                brandTextStartX = 72f + drawW + 18f
             }
-            canvas.drawText("GAAN", 72f, 128f, brandPaint)
+
+            if (brandWordmarkBmp != null && brandWordmarkBmp.width > 0 && brandWordmarkBmp.height > 0) {
+                val markH = 54f
+                val markW = markH * (brandWordmarkBmp.width.toFloat() / brandWordmarkBmp.height.toFloat())
+                val markRect = RectF(
+                    brandTextStartX,
+                    headerCenterY - markH / 2f,
+                    brandTextStartX + markW,
+                    headerCenterY + markH / 2f,
+                )
+                canvas.drawBitmap(brandWordmarkBmp, null, markRect, logoPaint)
+            } else {
+                val brandPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.WHITE
+                    textSize = 42f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    letterSpacing = 0.08f
+                }
+                canvas.drawText("GAAN", brandTextStartX, 132f, brandPaint)
+            }
 
             val replayTagPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = android.graphics.Color.WHITE
@@ -283,6 +327,21 @@ object ReplayStoryCardExporter {
                 letterSpacing = 0.1f
             }
             canvas.drawText("GAAN", w - 72f, h - 78f, badgePaint)
+            if (brandLogoBmp != null && brandLogoBmp.width > 0 && brandLogoBmp.height > 0) {
+                val textW = badgePaint.measureText("GAAN")
+                val smallBox = 38f
+                val aspect = brandLogoBmp.width.toFloat() / brandLogoBmp.height.toFloat()
+                val drawW = if (aspect >= 1f) smallBox else smallBox * aspect
+                val drawH = if (aspect >= 1f) smallBox / aspect else smallBox
+                val rightX = w - 72f - textW - 12f
+                val footerLogoRect = RectF(
+                    rightX - drawW,
+                    (h - 88f) - drawH / 2f,
+                    rightX,
+                    (h - 88f) + drawH / 2f,
+                )
+                canvas.drawBitmap(brandLogoBmp, null, footerLogoRect, logoPaint)
+            }
 
             bitmap
         }

@@ -5,6 +5,7 @@ package iad1tya.echo.music.ui.screens.artist
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -35,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -207,7 +209,7 @@ fun ArtistScreen(
             state = lazyListState,
             contentPadding = LocalPlayerAwareWindowInsets.current.asPaddingValues(),
         ) {
-            if (artistPage == null && !showLocal) {
+            if (artistPage == null && !showLocal && !viewModel.artistNotFound) {
                 item(key = "shimmer") {
                     ShimmerHost (
                         modifier = Modifier
@@ -293,8 +295,12 @@ fun ArtistScreen(
                 }
             } else {
                 item(key = "header") {
-                    val thumbnail = artistPage?.artist?.thumbnail ?: libraryArtist?.artist?.thumbnailUrl
-                    val artistName = artistPage?.artist?.title ?: libraryArtist?.artist?.name
+                    val thumbnail = artistPage?.artist?.thumbnail
+                        ?: libraryArtist?.artist?.thumbnailUrl
+                        ?: viewModel.resolvedFallbackThumb
+                    val artistName = artistPage?.artist?.title
+                        ?: libraryArtist?.artist?.name
+                        ?: viewModel.resolvedArtistName
 
                     var backgroundVideoUrl by remember { mutableStateOf<String?>(null) }
                     LaunchedEffect(artistName, showArtistBackgroundVideo) {
@@ -679,6 +685,30 @@ fun ArtistScreen(
                     }
                 }
 
+
+                val fallbackArtistName = libraryArtist?.artist?.name ?: viewModel.resolvedArtistName
+                if (artistPage == null && viewModel.artistNotFound && !showLocal && !fallbackArtistName.isNullOrBlank()) {
+                    item(key = "artist_fallback_search") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Full artist channel details aren't available right now.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = { navController.navigate("search/${Uri.encode(fallbackArtistName)}") },
+                                shape = RoundedCornerShape(24.dp),
+                            ) {
+                                Text("Search \"$fallbackArtistName\" on GAAN")
+                            }
+                        }
+                    }
+                }
 
                 if (showLocal) {
                     if (librarySongs.isNotEmpty()) {

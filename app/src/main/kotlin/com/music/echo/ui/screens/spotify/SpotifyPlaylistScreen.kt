@@ -83,6 +83,7 @@ fun SpotifyPlaylistScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     val resolvingIndex by viewModel.resolvingIndex.collectAsState()
+    val isRetryingUnavailable by viewModel.isRetryingUnavailable.collectAsState()
 
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
@@ -310,13 +311,24 @@ fun SpotifyPlaylistScreen(
                                     }
                                 }
 
-                                if (unavailableCount > 0 && matchingCount == 0) {
+                                if (unavailableCount > 0 || isRetryingUnavailable) {
                                     OutlinedButton(
                                         onClick = viewModel::retryUnavailable,
+                                        enabled = unavailableCount > 0 && !isRetryingUnavailable,
                                         modifier = Modifier.fillMaxWidth(),
                                         shape = RoundedCornerShape(12.dp),
                                     ) {
-                                        Text("Retry $unavailableCount unmatched tracks")
+                                        if (isRetryingUnavailable) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = SpotifyGreen,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Retrying unavailable tracks...")
+                                        } else {
+                                            Text("Retry $unavailableCount unavailable")
+                                        }
                                     }
                                 }
                             }
@@ -363,8 +375,8 @@ private fun SpotifyTrackRow(
         },
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(if (isUnavailable) 0.5f else 1f)
-            .clickable(enabled = !isUnavailable, onClick = onClick),
+            .alpha(if (isUnavailable) 0.62f else 1f)
+            .clickable(onClick = onClick),
     ) {
         Row(
             modifier = Modifier
@@ -439,8 +451,9 @@ private fun SpotifyTrackRow(
                 }
                 isUnavailable -> {
                     Text(
-                        text = "Unavailable",
+                        text = "Unavailable · Retry",
                         style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }

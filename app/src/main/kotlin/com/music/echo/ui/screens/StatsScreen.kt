@@ -260,11 +260,14 @@ fun StatsScreen(
                                 TopArtistSpotlightCard(
                                     artist = topArtist,
                                     onClick = {
-                                        val id = topArtist.artistId
-                                        if (!id.isNullOrBlank()) {
-                                            navController.navigate("artist/$id")
+                                        val cleanName = ReplayFormat.cleanArtistName(topArtist.name)
+                                        val id = topArtist.artistId?.takeIf {
+                                            it.isNotBlank() && !it.startsWith("LA") && !it.startsWith("replay_")
+                                        }
+                                        if (id != null) {
+                                            navController.navigate("artist/${Uri.encode(id)}")
                                         } else {
-                                            navController.navigate("search/${Uri.encode(topArtist.name)}")
+                                            navController.navigate("artist/${Uri.encode("name_$cleanName")}")
                                         }
                                     },
                                 )
@@ -356,11 +359,14 @@ fun StatsScreen(
                                             rank = index + 1,
                                             artist = artist,
                                             onClick = {
-                                                val id = artist.artistId
-                                                if (!id.isNullOrBlank()) {
-                                                    navController.navigate("artist/$id")
+                                                val cleanName = ReplayFormat.cleanArtistName(artist.name)
+                                                val id = artist.artistId?.takeIf {
+                                                    it.isNotBlank() && !it.startsWith("LA") && !it.startsWith("replay_")
+                                                }
+                                                if (id != null) {
+                                                    navController.navigate("artist/${Uri.encode(id)}")
                                                 } else {
-                                                    navController.navigate("search/${Uri.encode(artist.name)}")
+                                                    navController.navigate("artist/${Uri.encode("name_$cleanName")}")
                                                 }
                                             },
                                         )
@@ -1226,6 +1232,7 @@ private fun ReplayActivityCalendarCard(
     val bestDay = ReplayFormat.biggestDay(allCells)
     val dayTipFmt = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
     val monthHeaderFmt = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
+    val shortMonthFmt = DateTimeFormatter.ofPattern("MMM", Locale.getDefault())
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -1246,11 +1253,18 @@ private fun ReplayActivityCalendarCard(
                 MilestoneStatCell(value = summary.uniqueAlbums, label = "Albums")
             }
 
-            bestDay?.let { (date, ms) ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Biggest day: ${date.format(dayTipFmt)} (${ReplayFormat.fmtHours(ms)})",
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                    text = "Listening calendar",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                bestDay?.let { (date, ms) ->
+                    Text(
+                        text = "Biggest day: ${date.format(dayTipFmt)} (${ReplayFormat.fmtHours(ms)})",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                    )
+                }
             }
 
             if (!wide) {
@@ -1273,57 +1287,231 @@ private fun ReplayActivityCalendarCard(
                         Icon(Icons.Rounded.ChevronRight, contentDescription = "Next month")
                     }
                 }
-            }
 
-            val calScrollState = rememberScrollState()
-            LaunchedEffect(wide, weeks.size) {
-                if (wide) {
-                    calScrollState.scrollTo(calScrollState.maxValue)
-                } else {
-                    calScrollState.scrollTo(0)
+                // Weekday header row (Mon .. Sun)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach { dayName ->
+                        Text(
+                            text = dayName,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
-            }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(calScrollState),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                weeks.forEach { week ->
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        week.forEach { cell ->
-                            HeatmapCellBox(
-                                cell = cell,
-                                maxMs = calMax,
-                                isBest = bestDay?.first == cell.date && cell.inRange,
-                                accentColor = accentColor,
-                                onClick = {
-                                    if (cell.inRange && !cell.ahead) {
-                                        val desc = if (cell.ms > 0L) ReplayFormat.fmtHours(cell.ms) else "no listening"
-                                        onSelectDayTip("${cell.date.format(dayTipFmt)} · $desc")
+                // Full-width month calendar rows (7 days per week)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    weeks.forEach { week ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            week.forEach { cell ->
+                                MonthCalendarDayTile(
+                                    cell = cell,
+                                    today = today,
+                                    maxMs = calMax,
+                                    isBest = bestDay?.first == cell.date && cell.inRange,
+                                    accentColor = accentColor,
+                                    onClick = {
+                                        if (cell.inRange && !cell.ahead) {
+                                            val desc = if (cell.ms > 0L) ReplayFormat.fmtHours(cell.ms) else "no listening"
+                                            onSelectDayTip("${cell.date.format(dayTipFmt)} · $desc")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                val calScrollState = rememberScrollState()
+                LaunchedEffect(wide, weeks.size) {
+                    calScrollState.scrollTo(calScrollState.maxValue)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    // Fixed weekday axis labels on the left (Mon, Wed, Fri)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(top = 18.dp),
+                    ) {
+                        listOf("M", "", "W", "", "F", "", "").forEach { lbl ->
+                            Box(
+                                modifier = Modifier.height(16.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = lbl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(calScrollState),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        weeks.forEachIndexed { wIdx, week ->
+                            val firstInWeek = week.firstOrNull { it.inRange }?.date
+                            val prevWeekMonth = if (wIdx > 0) weeks[wIdx - 1].firstOrNull { it.inRange }?.date?.monthValue else null
+                            val showMonthLbl = firstInWeek != null && firstInWeek.monthValue != prevWeekMonth && firstInWeek.dayOfMonth <= 7
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Box(modifier = Modifier.height(14.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (showMonthLbl && firstInWeek != null) {
+                                        Text(
+                                            text = firstInWeek.format(shortMonthFmt),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
                                     }
-                                },
-                            )
+                                }
+                                week.forEach { cell ->
+                                    HeatmapCellBox(
+                                        cell = cell,
+                                        maxMs = calMax,
+                                        isBest = bestDay?.first == cell.date && cell.inRange,
+                                        accentColor = accentColor,
+                                        onClick = {
+                                            if (cell.inRange && !cell.ahead) {
+                                                val desc = if (cell.ms > 0L) ReplayFormat.fmtHours(cell.ms) else "no listening"
+                                                onSelectDayTip("${cell.date.format(dayTipFmt)} · $desc")
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            if (!selectedDayTip.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = accentColor.copy(alpha = 0.16f),
+            // Compact heat scale legend + selected day tip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (!selectedDayTip.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = accentColor.copy(alpha = 0.16f),
+                    ) {
+                        Text(
+                            text = selectedDayTip,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = accentColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Tap any day for details",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
-                        text = selectedDayTip,
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = accentColor,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        text = "Less",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    listOf(0.10f, 0.28f, 0.50f, 0.76f, 1.0f).forEachIndexed { i, alpha ->
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(
+                                    if (i == 0) MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
+                                    else accentColor.copy(alpha = alpha)
+                                )
+                        )
+                    }
+                    Text(
+                        text = "More",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MonthCalendarDayTile(
+    cell: ReplayDayStat,
+    today: LocalDate,
+    maxMs: Long,
+    isBest: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!cell.inRange) {
+        Spacer(modifier = modifier.height(40.dp))
+        return
+    }
+    val level = if (cell.ahead || cell.ms <= 0L) {
+        0
+    } else {
+        ceil((cell.ms.toDouble() / maxMs.coerceAtLeast(1L).toDouble()) * 4.0).toInt().coerceIn(1, 4)
+    }
+    val bg = when {
+        cell.ahead -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
+        level == 0 -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+        level == 1 -> accentColor.copy(alpha = 0.28f)
+        level == 2 -> accentColor.copy(alpha = 0.50f)
+        level == 3 -> accentColor.copy(alpha = 0.76f)
+        else -> accentColor
+    }
+    val isToday = cell.date == today
+    val textColor = when {
+        cell.ahead -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.30f)
+        level >= 3 -> Color.White
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Box(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .then(
+                when {
+                    isBest -> Modifier.border(1.5.dp, Color.White, RoundedCornerShape(10.dp))
+                    isToday -> Modifier.border(1.2.dp, accentColor, RoundedCornerShape(10.dp))
+                    else -> Modifier
+                }
+            )
+            .clickable(enabled = !cell.ahead, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = cell.date.dayOfMonth.toString(),
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (cell.ms > 0L || isToday) FontWeight.Bold else FontWeight.Medium,
+            ),
+            color = textColor,
+        )
     }
 }
 

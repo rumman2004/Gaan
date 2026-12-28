@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
@@ -98,8 +99,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.NavController
@@ -192,7 +195,9 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Surface
+import androidx.compose.ui.zIndex
 import kotlin.math.abs
+import androidx.compose.ui.zIndex
 import kotlin.math.absoluteValue
 import iad1tya.echo.music.viewmodels.DailyDiscoverItem
 import iad1tya.echo.music.viewmodels.HomePlaylistCardModel
@@ -211,6 +216,7 @@ sealed class HomeSection(val id: String, val baseWeight: Int) {
     data object QuickPicks : HomeSection("quick_picks", 90)
     data object SpotifyPlaylists : HomeSection("spotify_playlists", 85)
     data object DailyDiscover : HomeSection("daily_discover", 80)
+    data object TrendingCharts : HomeSection("trending_charts", 65)
     data object KeepListening : HomeSection("keep_listening", 50)
     data object AccountPlaylists : HomeSection("account_playlists", 40)
     data object ForgottenFavorites : HomeSection("forgotten_favorites", 30)
@@ -592,14 +598,85 @@ private data class HomeHeroEntry(
     val subtitle: String,
     val badge: String,
     val thumb: String,
-    val song: Song,
+    val song: Song? = null,
+    val ytSong: SongItem? = null,
+    val album: AlbumItem? = null,
+    val playlist: PlaylistItem? = null,
 )
+
+private val HERO_GENRE_COLORS = listOf(
+    Color(0xFFE13300),
+    Color(0xFF4B2AAD),
+    Color(0xFF023E8A),
+    Color(0xFFC9184A),
+    Color(0xFF2D6A4F),
+    Color(0xFF8D4E1D),
+    Color(0xFF1D5D9B),
+    Color(0xFF6B2D5C),
+)
+
+private fun genreAccentColor(title: String): Color {
+    var hash = 0
+    for (ch in title) {
+        hash = (hash * 31 + ch.code)
+    }
+    return HERO_GENRE_COLORS[kotlin.math.abs(hash) % HERO_GENRE_COLORS.size]
+}
+
+@Composable
+private fun GaanGenreMoodCard(
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val accent = remember(title) { genreAccentColor(title) }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(onClick = onClick),
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.08f))
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(6.dp)
+                    .fillMaxSize()
+                    .background(accent)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.2).sp,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+            )
+        }
+    }
+}
 
 private fun primaryArtistKey(text: String): String =
     text.split(Regex(",|&|\\bfeat\\.|\\bft\\.|\\bwith\\b", RegexOption.IGNORE_CASE))
         .firstOrNull()?.trim()?.lowercase().orEmpty()
 
-/** Editorial centered Hero Carousel modeled after Gaan iOS HomeHeroSection / CarouselGallery. */
+/** Multi-browse Hero Carousel with expanding large, medium, and peeking cards. */
 @Composable
 private fun GaanHeroCarousel(
     items: List<HomeHeroEntry>,
@@ -607,29 +684,20 @@ private fun GaanHeroCarousel(
     isRefreshingAi: Boolean,
     onRefreshAi: () -> Unit,
     onSeeAll: () -> Unit,
-    onPlay: (Song) -> Unit,
-    onLongClick: (Song) -> Unit,
+    onOpenEntry: (HomeHeroEntry) -> Unit,
+    onPlayEntry: (HomeHeroEntry) -> Unit,
+    onLongClickEntry: (HomeHeroEntry) -> Unit,
 ) {
     if (items.isEmpty()) return
 
-    val pagerState = rememberPagerState(pageCount = { items.size })
-
-    LaunchedEffect(items.map { it.id }) {
-        if (items.size > 1) {
-            while (true) {
-                kotlinx.coroutines.delay(6_500L)
-                if (!pagerState.isScrollInProgress) {
-                    pagerState.animateScrollToPage((pagerState.currentPage + 1) % items.size)
-                }
-            }
-        }
-    }
+    val carouselState = rememberCarouselState { items.size }
+    val heroShape = RoundedCornerShape(28.dp)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp, bottom = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(top = 6.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
             modifier = Modifier
@@ -654,7 +722,7 @@ private fun GaanHeroCarousel(
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
                     shape = CircleShape,
@@ -680,164 +748,163 @@ private fun GaanHeroCarousel(
                         }
                     }
                 }
+                Text(
+                    text = "See all",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .combinedClickable(onClick = onSeeAll)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
             }
         }
 
-        HorizontalPager(
-            state = pagerState,
-            contentPadding = PaddingValues(horizontal = 52.dp),
-            pageSpacing = 12.dp,
-            beyondViewportPageCount = 2,
+        HorizontalMultiBrowseCarousel(
+            state = carouselState,
+            preferredItemWidth = 228.dp,
+            itemSpacing = 8.dp,
+            contentPadding = PaddingValues(horizontal = 16.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(266.dp),
-        ) { page ->
-            val entry = items[page]
-            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-            val absOffset = abs(pageOffset).coerceIn(0f, 1.5f)
-            val scale = 1f - (0.12f * minOf(absOffset, 1f))
-            val tiltDeg = (pageOffset.coerceIn(-1.5f, 1.5f)) * -4.5f
-            val alpha = 1f - (0.28f * minOf(absOffset, 1f))
-            val isCentered = absOffset < 0.35f
+                .height(236.dp),
+        ) { index ->
+            val entry = items[index]
+            val drawInfo = carouselItemDrawInfo
+            val density = LocalDensity.current
+            val widthRange = (drawInfo.maxSize - drawInfo.minSize).coerceAtLeast(1f)
+            val expansion = ((drawInfo.size - drawInfo.minSize) / widthRange).coerceIn(0f, 1f)
+            val titleAlpha = ((expansion - 0.22f) / 0.28f).coerceIn(0f, 1f)
+            val detailAlpha = ((expansion - 0.62f) / 0.28f).coerceIn(0f, 1f)
+            val visibleMaskWidth = with(density) {
+                drawInfo.maskRect.width.coerceAtLeast(0f).toDp()
+            }
 
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                shadowElevation = if (isCentered) 14.dp else 2.dp,
-                border = BorderStroke(
-                    width = if (isCentered) 1.5.dp else 0.6.dp,
-                    color = if (isCentered) MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-                    else Color.White.copy(alpha = 0.14f),
-                ),
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        rotationZ = tiltDeg
-                        translationY = 10.dp.toPx() * minOf(absOffset, 1f)
-                        this.alpha = alpha
-                    }
-                    .clip(RoundedCornerShape(24.dp))
+                    .maskClip(heroShape)
+                    .maskBorder(
+                        BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        heroShape,
+                    )
                     .combinedClickable(
-                        onClick = { onPlay(entry.song) },
-                        onLongClick = { onLongClick(entry.song) },
+                        onClick = { onOpenEntry(entry) },
+                        onLongClick = { onLongClickEntry(entry) },
                     ),
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(entry.thumb.resize(900, 900))
-                            .memoryCachePolicy(CachePolicy.ENABLED)
-                            .diskCachePolicy(CachePolicy.ENABLED)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = entry.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    0f to Color.Black.copy(alpha = 0.08f),
-                                    0.45f to Color.Black.copy(alpha = 0.25f),
-                                    1f to Color.Black.copy(alpha = 0.90f),
-                                )
-                            )
-                    )
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(entry.thumb.resize(900, 900))
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = entry.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.56f),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(14.dp),
-                    ) {
-                        Text(
-                            text = entry.badge,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.6.sp,
-                            ),
-                            color = Color.White,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Black.copy(alpha = 0.04f),
+                                0.52f to Color.Black.copy(alpha = 0.24f),
+                                1f to Color.Black.copy(alpha = 0.88f),
+                            )
                         )
-                    }
+                )
 
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                // Visible-window aligned overlay so labels never clip off the left/right mask edge
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .offset { IntOffset(drawInfo.maskRect.left.roundToInt(), 0) }
+                        .width(visibleMaskWidth),
+                ) {
+                    if (detailAlpha > 0.02f) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.Black.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(14.dp)
+                                .graphicsLayer { alpha = detailAlpha },
+                        ) {
                             Text(
-                                text = entry.title,
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                text = entry.badge,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.5.sp,
+                                ),
                                 color = Color.White,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = entry.subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.80f),
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
+                    }
 
-                        if (isCentered) {
-                            Surface(
-                                shape = CircleShape,
-                                color = Color.White,
-                                contentColor = Color(0xFF0E0E12),
-                                shadowElevation = 6.dp,
+                    if (titleAlpha > 0.02f) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(
                                 modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .combinedClickable(onClick = { onPlay(entry.song) }),
+                                    .weight(1f)
+                                    .graphicsLayer { alpha = titleAlpha },
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = "Play ${entry.title}",
-                                        modifier = Modifier.size(26.dp),
+                                Text(
+                                    text = entry.title,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = (-0.2).sp,
+                                    ),
+                                    color = Color.White,
+                                    maxLines = if (detailAlpha > 0.5f) 2 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (detailAlpha > 0.05f) {
+                                    Text(
+                                        text = entry.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.80f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.graphicsLayer { alpha = detailAlpha },
                                     )
+                                }
+                            }
+
+                            if (detailAlpha > 0.25f) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.White,
+                                    contentColor = Color(0xFF0E0E12),
+                                    shadowElevation = 4.dp,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .graphicsLayer { alpha = detailAlpha }
+                                        .clip(CircleShape)
+                                        .combinedClickable(onClick = { onPlayEntry(entry) }),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Play ${entry.title}",
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
-
-        if (items.size > 1) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                repeat(items.size) { index ->
-                    val active = pagerState.currentPage == index
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 3.dp)
-                            .height(6.dp)
-                            .width(if (active) 18.dp else 6.dp)
-                            .clip(CircleShape)
-                            .background(
-                                MaterialTheme.colorScheme.primary.copy(
-                                    alpha = if (active) 0.95f else 0.32f
-                                )
-                            )
-                    )
                 }
             }
         }
@@ -974,7 +1041,7 @@ private fun CompactMusicCard(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val cardShape = CutCornerShape(topStart = 4.dp, topEnd = 14.dp, bottomEnd = 4.dp, bottomStart = 14.dp)
+    val cardShape = RoundedCornerShape(16.dp)
     Column(
         modifier = modifier
             .width(148.dp)
@@ -1050,7 +1117,7 @@ private fun CompactAlbumCard(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val cardShape = CutCornerShape(topStart = 4.dp, topEnd = 14.dp, bottomEnd = 4.dp, bottomStart = 14.dp)
+    val cardShape = RoundedCornerShape(16.dp)
     Column(
         modifier = modifier
             .width(148.dp)
@@ -1267,8 +1334,17 @@ fun HomeScreen(
     val explorePage by viewModel.explorePage.collectAsState()
     val dailyDiscover by viewModel.dailyDiscover.collectAsState()
     val communityPlaylists by viewModel.communityPlaylists.collectAsState()
+    val trendingCharts by viewModel.trendingCharts.collectAsState()
+    val personalizedNewReleases by viewModel.personalizedNewReleases.collectAsState()
 
-    val heroItems = remember(aiRecommendedPlaylist, dailyDiscover, quickPicks, mostPlayedSongs) {
+    val heroItems = remember(
+        aiRecommendedPlaylist,
+        personalizedNewReleases,
+        dailyDiscover,
+        trendingCharts,
+        quickPicks,
+        mostPlayedSongs,
+    ) {
         val out = ArrayList<HomeHeroEntry>()
         val seenIds = HashSet<String>()
         val seenThumbs = HashSet<String>()
@@ -1276,10 +1352,11 @@ fun HomeScreen(
 
         fun tryAdd(entry: HomeHeroEntry, uniqueArtist: Boolean): Boolean {
             if (entry.thumb.isBlank()) return false
+            val entityId = entry.song?.id ?: entry.ytSong?.id ?: entry.album?.id ?: entry.playlist?.id ?: entry.id
             val ak = primaryArtistKey(entry.subtitle)
-            if (entry.song.id in seenIds || entry.thumb in seenThumbs) return false
+            if (entityId in seenIds || entry.thumb in seenThumbs) return false
             if (uniqueArtist && ak.isNotBlank() && ak in seenArtists) return false
-            seenIds += entry.song.id
+            seenIds += entityId
             seenThumbs += entry.thumb
             if (ak.isNotBlank()) seenArtists += ak
             out += entry
@@ -1297,31 +1374,35 @@ fun HomeScreen(
                 song = s,
             )
         }
+        personalizedNewReleases.take(4).forEach { album ->
+            candidates += HomeHeroEntry(
+                id = "rel_${album.id}",
+                title = album.title,
+                subtitle = album.artists?.joinToString(", ") { it.name }.orEmpty(),
+                badge = album.year?.let { "New · $it" } ?: "New Release",
+                thumb = album.thumbnail,
+                album = album,
+            )
+        }
         dailyDiscover.orEmpty().forEach { item ->
             val rec = item.recommendation as? SongItem ?: return@forEach
-            val recSong = Song(
-                song = iad1tya.echo.music.db.entities.SongEntity(
-                    id = rec.id,
-                    title = rec.title,
-                    thumbnailUrl = rec.thumbnail,
-                    duration = rec.duration ?: 0,
-                    explicit = rec.explicit,
-                ),
-                artists = rec.artists.map {
-                    iad1tya.echo.music.db.entities.ArtistEntity(
-                        id = it.id ?: "yt_${it.name}",
-                        name = it.name,
-                    )
-                },
-                album = null,
-            )
             candidates += HomeHeroEntry(
                 id = "discover_${rec.id}",
                 title = rec.title,
                 subtitle = rec.artists.joinToString(", ") { it.name },
                 badge = "Recommended",
                 thumb = rec.thumbnail,
-                song = recSong,
+                ytSong = rec,
+            )
+        }
+        trendingCharts.take(4).forEach { chartSong ->
+            candidates += HomeHeroEntry(
+                id = "chart_${chartSong.id}",
+                title = chartSong.title,
+                subtitle = chartSong.artists.joinToString(", ") { it.name },
+                badge = "Trending",
+                thumb = chartSong.thumbnail,
+                ytSong = chartSong,
             )
         }
         quickPicks.orEmpty().forEach { s ->
@@ -1346,12 +1427,12 @@ fun HomeScreen(
         }
 
         for (c in candidates) {
-            if (out.size >= 6) break
+            if (out.size >= 7) break
             tryAdd(c, uniqueArtist = true)
         }
         if (out.size < 4) {
             for (c in candidates) {
-                if (out.size >= 6) break
+                if (out.size >= 7) break
                 tryAdd(c, uniqueArtist = false)
             }
         }
@@ -1374,8 +1455,12 @@ fun HomeScreen(
     val mostPlayedCompact = remember(quickPicks) {
         quickPicks?.distinctBy { it.id }?.take(10) ?: emptyList()
     }
-    val newReleaseAlbums = remember(explorePage) {
-        explorePage?.newReleaseAlbums?.distinctBy { it.id }?.take(12) ?: emptyList()
+    val newReleaseAlbums = remember(personalizedNewReleases, explorePage) {
+        if (personalizedNewReleases.isNotEmpty()) {
+            personalizedNewReleases.distinctBy { it.id }.take(14)
+        } else {
+            explorePage?.newReleaseAlbums?.distinctBy { it.id }?.take(14) ?: emptyList()
+        }
     }
     val discoverSongs = remember(dailyDiscover) {
         dailyDiscover?.map { it.recommendation }?.distinctBy { it.id }?.take(10) ?: emptyList()
@@ -1610,6 +1695,7 @@ fun HomeScreen(
         spotifySession.isConnected,
         spotifyPlaylists,
         homePlaylists,
+        trendingCharts,
     ) {
         val list = mutableListOf<HomeSection>()
 
@@ -1619,6 +1705,7 @@ fun HomeScreen(
         }
         if (aiRecommendedPlaylist != null && aiRecommendedPlaylist!!.second.isNotEmpty()) list.add(HomeSection.AiRecommendations)
         if (quickPicks?.isNotEmpty() == true) list.add(HomeSection.QuickPicks)
+        if (trendingCharts.isNotEmpty()) list.add(HomeSection.TrendingCharts)
         if (communityPlaylists?.isNotEmpty() == true) list.add(HomeSection.FromTheCommunity)
         if (dailyDiscover?.isNotEmpty() == true) list.add(HomeSection.DailyDiscover)
         if (keepListening?.isNotEmpty() == true) list.add(HomeSection.KeepListening)
@@ -1648,6 +1735,7 @@ fun HomeScreen(
                     HomeSection.QuickPicks -> 10000
                     HomeSection.SpotifyPlaylists -> 9000
                     HomeSection.AiRecommendations -> 8500
+                    HomeSection.TrendingCharts -> 450
                     HomeSection.SpeedDial,
                     HomeSection.DailyDiscover -> 500 
 
@@ -1686,6 +1774,7 @@ fun HomeScreen(
                 HomeSection.QuickPicks to 1000,
                 HomeSection.SpotifyPlaylists to 900,
                 HomeSection.AiRecommendations to 850,
+                HomeSection.TrendingCharts to 110,
                 HomeSection.SpeedDial to 100,
                 HomeSection.AccountPlaylists to 85,
                 HomeSection.FromTheCommunity to 80,
@@ -1768,22 +1857,86 @@ fun HomeScreen(
                             subtitle = heroSub,
                             isRefreshingAi = isGeneratingAi,
                             onRefreshAi = { viewModel.refreshAiRecommendations(force = true) },
-                            onSeeAll = { navController.navigate("spotify_hub") },
-                            onPlay = { song ->
-                                if (song.id == mediaMetadata?.id) {
-                                    playerConnection.togglePlayPause()
-                                } else {
-                                    playerConnection.playQueue(YouTubeQueue.radio(song.toMediaMetadata()))
+                            onSeeAll = { navController.navigate("charts_screen") },
+                            onOpenEntry = { entry ->
+                                when {
+                                    entry.album != null -> navController.navigate("album/${entry.album.id}")
+                                    entry.playlist != null -> navController.navigateToPlaylistItem(entry.playlist)
+                                    entry.song != null -> {
+                                        if (entry.song.id == mediaMetadata?.id) {
+                                            playerConnection.togglePlayPause()
+                                        } else {
+                                            playerConnection.playQueue(YouTubeQueue.radio(entry.song.toMediaMetadata()))
+                                        }
+                                    }
+                                    entry.ytSong != null -> {
+                                        if (entry.ytSong.id == mediaMetadata?.id) {
+                                            playerConnection.togglePlayPause()
+                                        } else {
+                                            playerConnection.playQueue(
+                                                YouTubeQueue(
+                                                    entry.ytSong.endpoint ?: WatchEndpoint(videoId = entry.ytSong.id),
+                                                    entry.ytSong.toMediaMetadata()
+                                                )
+                                            )
+                                        }
+                                    }
                                 }
                             },
-                            onLongClick = { song ->
+                            onPlayEntry = { entry ->
+                                when {
+                                    entry.song != null -> {
+                                        if (entry.song.id == mediaMetadata?.id) {
+                                            playerConnection.togglePlayPause()
+                                        } else {
+                                            playerConnection.playQueue(YouTubeQueue.radio(entry.song.toMediaMetadata()))
+                                        }
+                                    }
+                                    entry.ytSong != null -> {
+                                        if (entry.ytSong.id == mediaMetadata?.id) {
+                                            playerConnection.togglePlayPause()
+                                        } else {
+                                            playerConnection.playQueue(
+                                                YouTubeQueue(
+                                                    entry.ytSong.endpoint ?: WatchEndpoint(videoId = entry.ytSong.id),
+                                                    entry.ytSong.toMediaMetadata()
+                                                )
+                                            )
+                                        }
+                                    }
+                                    entry.album != null -> {
+                                        playerConnection.playQueue(YouTubeAlbumRadio(entry.album.playlistId))
+                                    }
+                                    entry.playlist != null -> {
+                                        navController.navigateToPlaylistItem(entry.playlist)
+                                    }
+                                }
+                            },
+                            onLongClickEntry = { entry ->
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 menuState.show {
-                                    SongMenu(
-                                        originalSong = song,
-                                        navController = navController,
-                                        onDismiss = menuState::dismiss
-                                    )
+                                    when {
+                                        entry.song != null -> SongMenu(
+                                            originalSong = entry.song,
+                                            navController = navController,
+                                            onDismiss = menuState::dismiss,
+                                        )
+                                        entry.ytSong != null -> YouTubeSongMenu(
+                                            song = entry.ytSong,
+                                            navController = navController,
+                                            onDismiss = menuState::dismiss,
+                                        )
+                                        entry.album != null -> YouTubeAlbumMenu(
+                                            albumItem = entry.album,
+                                            navController = navController,
+                                            onDismiss = menuState::dismiss,
+                                        )
+                                        entry.playlist != null -> YouTubePlaylistMenu(
+                                            playlist = entry.playlist,
+                                            coroutineScope = scope,
+                                            onDismiss = menuState::dismiss,
+                                        )
+                                    }
                                 }
                             }
                         )
@@ -2286,13 +2439,159 @@ fun HomeScreen(
                                 }
                             }
                         }
+                        HomeSection.TrendingCharts -> {
+                            val topCharts = trendingCharts.take(6)
+                            if (topCharts.isNotEmpty()) {
+                                item(key = "trending_now_header") {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "Trending now",
+                                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                            )
+                                            Text(
+                                                text = "See all",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .combinedClickable(onClick = { navController.navigate("charts_screen") })
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = "Top moving songs across the charts",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                item(key = "trending_now_card") {
+                                    Surface(
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                        ) {
+                                            topCharts.forEachIndexed { idx, chartSong ->
+                                                val isActive = chartSong.id == mediaMetadata?.id
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .combinedClickable(
+                                                            onClick = {
+                                                                if (isActive) {
+                                                                    playerConnection.togglePlayPause()
+                                                                } else {
+                                                                    playerConnection.playQueue(
+                                                                        YouTubeQueue(
+                                                                            chartSong.endpoint ?: WatchEndpoint(videoId = chartSong.id),
+                                                                            chartSong.toMediaMetadata(),
+                                                                        )
+                                                                    )
+                                                                }
+                                                            },
+                                                            onLongClick = {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                menuState.show {
+                                                                    YouTubeSongMenu(
+                                                                        song = chartSong,
+                                                                        navController = navController,
+                                                                        onDismiss = menuState::dismiss,
+                                                                    )
+                                                                }
+                                                            },
+                                                        )
+                                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                ) {
+                                                    Text(
+                                                        text = String.format(Locale.US, "%02d", idx + 1),
+                                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                                                        color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.width(24.dp),
+                                                    )
+                                                    AsyncImage(
+                                                        model = chartSong.thumbnail.resize(240, 240),
+                                                        contentDescription = chartSong.title,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier
+                                                            .size(46.dp)
+                                                            .clip(RoundedCornerShape(10.dp)),
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = chartSong.title,
+                                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                            color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        Text(
+                                                            text = chartSong.artists.joinToString(", ") { it.name },
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         HomeSection.FromTheCommunity -> {
                             communityPlaylists?.takeIf { it.isNotEmpty() }?.let { playlists ->
                                 item(key = "community_playlists_title") {
-                                    NavigationTitle(
-                                        title = stringResource(R.string.from_the_community),
-                                        modifier = Modifier.animateItem()
-                                    )
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "Trending community playlists",
+                                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                            )
+                                            Text(
+                                                text = "Charts",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .combinedClickable(onClick = { navController.navigate("charts_screen") })
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = "Mixes curated by listeners matching your taste",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
 
                                 item(key = "community_playlists_content") {
@@ -2787,31 +3086,55 @@ fun HomeScreen(
                         HomeSection.MoodAndGenres -> {
                             explorePage?.moodAndGenres?.let { moodAndGenres ->
                                 item(key = "mood_and_genres_title") {
-                                    NavigationTitle(
-                                        title = stringResource(R.string.mood_and_genres),
-                                        onClick = {
-                                            navController.navigate("mood_and_genres")
-                                        },
-                                        modifier = Modifier.animateItem()
-                                    )
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "Browse by mood & genre",
+                                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                            )
+                                            Text(
+                                                text = "See all",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .combinedClickable(onClick = { navController.navigate("mood_and_genres") })
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = "Soundtracks for every focus, vibe, and hour",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                                 item(key = "mood_and_genres_list") {
                                     LazyHorizontalGrid(
-                                        rows = GridCells.Fixed(4),
-                                        contentPadding = PaddingValues(6.dp),
+                                        rows = GridCells.Fixed(2),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
                                         modifier = Modifier
-                                            .height((MoodAndGenresButtonHeight + 12.dp) * 4 + 12.dp)
-                                            .animateItem()
+                                            .fillMaxWidth()
+                                            .height(156.dp),
                                     ) {
-                                        items(moodAndGenres.distinctBy { it.title }, key = { it.title }) {
-                                            MoodAndGenresButton(
-                                                title = it.title,
+                                        items(moodAndGenres.distinctBy { it.title }, key = { "mg_${it.title}" }) { item ->
+                                            GaanGenreMoodCard(
+                                                title = item.title,
                                                 onClick = {
-                                                    navController.navigate("youtube_browse/${it.endpoint.browseId}?params=${it.endpoint.params}")
+                                                    navController.navigate("youtube_browse/${item.endpoint.browseId}?params=${item.endpoint.params}")
                                                 },
-                                                modifier = Modifier
-                                                    .padding(6.dp)
-                                                    .width(180.dp)
+                                                modifier = Modifier.width(172.dp),
                                             )
                                         }
                                     }
@@ -2922,29 +3245,63 @@ fun HomeScreen(
                     item(key = "most_played_compact_spacer") { Spacer(Modifier.height(8.dp)) }
                 }
 
-                // ── NEW RELEASES ──────────────────────────────────────────────────────
+                // ── NEW RELEASES (Personalized to artists & taste) ───────────────────
                 if (newReleaseAlbums.isNotEmpty()) {
                     item(key = "new_releases_header") {
-                        HomeSectionHeader(
-                            title = "New Releases",
-                            onSeeAll = { navController.navigate("new_release") },
-                            modifier = Modifier.animateItem(),
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "New releases",
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                )
+                                Text(
+                                    text = "See all",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .combinedClickable(onClick = { navController.navigate("new_release") })
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                )
+                            }
+                            Text(
+                                text = if (personalizedNewReleases.isNotEmpty()) {
+                                    "Fresh albums & singles matching artists and sounds you play"
+                                } else {
+                                    "Fresh albums & singles on YouTube Music"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                     item(key = "new_releases_list") {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.animateItem(),
                         ) {
                             items(
                                 items = newReleaseAlbums,
                                 key = { "nr_${it.id}" },
                             ) { album ->
+                                val artistLine = album.artists?.joinToString(", ") { it.name }.orEmpty()
+                                val sub = listOfNotNull(
+                                    artistLine.takeIf { it.isNotBlank() },
+                                    album.year?.toString(),
+                                ).joinToString(" · ")
                                 CompactAlbumCard(
                                     thumbnailUrl = album.thumbnail,
                                     title = album.title,
-                                    subtitle = album.artists?.joinToString(", ") { it.name } ?: "",
+                                    subtitle = sub,
                                     onClick = { navController.navigate("album/${album.id}") },
                                     onLongClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)

@@ -18,11 +18,12 @@ import iad1tya.echo.music.spotify.models.SpotifyTrack
 object SpotifyMapper {
 
     // Pre-compiled regex patterns for title normalization (avoids re-creation on each call)
-    private val FEAT_PATTERN = Regex("\\(feat\\..*?\\)")
-    private val FT_PATTERN = Regex("\\(ft\\..*?\\)")
+    private val FEAT_PATTERN = Regex("\\((?:feat|ft|with)\\.?\\s+[^)]*\\)", RegexOption.IGNORE_CASE)
     private val BRACKET_PATTERN = Regex("\\[.*?]")
-    private val REMASTER_PATTERN = Regex("\\(.*?remaster.*?\\)", RegexOption.IGNORE_CASE)
+    private val REMASTER_PATTERN = Regex("\\((?:[^)]*(?:remaster|deluxe|version|edit|mono|stereo|explicit|clean)[^)]*)\\)", RegexOption.IGNORE_CASE)
+    private val DASH_SUFFIX_PATTERN = Regex("\\s[-–—]\\s(?:remaster(?:ed)?|single|radio edit|acoustic|live|version|from\\s).*$", RegexOption.IGNORE_CASE)
     private val REMIX_PATTERN = Regex("\\(.*?remix.*?\\)", RegexOption.IGNORE_CASE)
+    private val INVISIBLE_CHARS_PATTERN = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
     private val NON_ALNUM_PATTERN = Regex("[^a-z0-9\\s]")
     private val MULTI_SPACE_PATTERN = Regex("\\s+")
 
@@ -69,10 +70,40 @@ object SpotifyMapper {
      * The query is optimized for finding the matching song on YouTube Music.
      */
     fun buildSearchQuery(track: SpotifyTrack): String {
-        val artist = track.artists.firstOrNull()?.name.orEmpty()
-        val title = track.name
+        val artist = track.artists.firstOrNull()?.name.orEmpty().replace(INVISIBLE_CHARS_PATTERN, "").trim()
+        val title = cleanTrackTitle(track.name)
         return if (artist.isEmpty()) title else "$artist $title"
     }
+
+    /**
+     * Generates progressively broader YouTube search queries for reliable track matching.
+     */
+    fun buildSearchQueries(track: SpotifyTrack): List<String> {
+        val rawTitle = track.name.replace(INVISIBLE_CHARS_PATTERN, "").trim()
+        val cleanTitle = cleanTrackTitle(rawTitle)
+        val firstArtist = track.artists.firstOrNull()?.name.orEmpty().replace(INVISIBLE_CHARS_PATTERN, "").trim()
+        val allArtists = track.artists.joinToString(" ") {
+            it.name.replace(INVISIBLE_CHARS_PATTERN, "").trim()
+        }.trim()
+
+        return buildList {
+            if (firstArtist.isNotBlank() && cleanTitle.isNotBlank()) add("$firstArtist $cleanTitle")
+            if (allArtists.isNotBlank() && rawTitle.isNotBlank()) add("$rawTitle $allArtists")
+            if (firstArtist.isNotBlank() && rawTitle.isNotBlank()) add("$rawTitle $firstArtist")
+            if (cleanTitle.isNotBlank()) add(cleanTitle)
+        }.map { it.replace(MULTI_SPACE_PATTERN, " ").trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    private fun cleanTrackTitle(title: String): String =
+        title.replace(INVISIBLE_CHARS_PATTERN, "")
+            .replace(FEAT_PATTERN, "")
+            .replace(BRACKET_PATTERN, "")
+            .replace(REMASTER_PATTERN, "")
+            .replace(DASH_SUFFIX_PATTERN, "")
+            .replace(MULTI_SPACE_PATTERN, " ")
+            .trim()
 
     /**
      * Returns the best thumbnail URL from a Spotify playlist, preferring medium resolution.
@@ -209,11 +240,12 @@ object SpotifyMapper {
 
     private fun normalizeTitle(title: String): String {
         return title.lowercase()
+            .replace(INVISIBLE_CHARS_PATTERN, "")
             .replace(FEAT_PATTERN, "")
-            .replace(FT_PATTERN, "")
             .replace(BRACKET_PATTERN, "")
             .replace(REMASTER_PATTERN, "")
             .replace(REMIX_PATTERN, "")
+            .replace(DASH_SUFFIX_PATTERN, "")
             .replace(NON_ALNUM_PATTERN, "")
             .replace(MULTI_SPACE_PATTERN, " ")
             .trim()

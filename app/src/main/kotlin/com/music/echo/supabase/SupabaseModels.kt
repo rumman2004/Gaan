@@ -135,6 +135,11 @@ data class LocalSyncSnapshot(
     val playlistIds: Set<String> = emptySet(),
     val playlistTrackIds: Map<String, Set<String>> = emptyMap(),
     val deletionSync: DeletionSyncState = DeletionSyncState(),
+    val syncedReplayDays: Map<String, Long> = emptyMap(),
+    val syncedReplayHours: Map<String, Long> = emptyMap(),
+    val syncedReplayTrackMs: Map<String, Long> = emptyMap(),
+    val syncedReplayArtistMs: Map<String, Long> = emptyMap(),
+    val syncedReplayAlbumMs: Map<String, Long> = emptyMap(),
 )
 
 @Serializable

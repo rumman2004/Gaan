@@ -1315,7 +1315,7 @@ interface DatabaseDao {
     fun clearPlaylist(playlistId: String)
 
     @Transaction
-    @Query("SELECT * FROM artist WHERE name = :name")
+    @Query("SELECT * FROM artist WHERE name = :name COLLATE NOCASE LIMIT 1")
     fun artistByName(name: String): ArtistEntity?
 
     @Query("SELECT * FROM artist WHERE id = :id LIMIT 1")
