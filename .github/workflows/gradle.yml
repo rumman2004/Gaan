@@ -95,7 +95,8 @@ jobs:
         run: |
           IS_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
           IS_MANUAL_RELEASE="${{ github.event.inputs.create_release == 'true' }}"
-          if [ "$IS_TAG" = "true" ] || [ "$IS_MANUAL_RELEASE" = "true" ]; then
+          IS_NIGHTLY="${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}"
+          if [ "$IS_TAG" = "true" ] || [ "$IS_MANUAL_RELEASE" = "true" ] || [ "$IS_NIGHTLY" = "true" ]; then
             echo "build_variant=Release" >> "$GITHUB_OUTPUT"
             echo "is_release=true" >> "$GITHUB_OUTPUT"
           else
