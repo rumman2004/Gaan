@@ -91,6 +91,14 @@ class SupabaseAuthManager @Inject constructor(
     private val anonKey: String
         get() = BuildConfig.SUPABASE_ANON_KEY.trim()
 
+    internal val publicAnonKey: String
+        get() = anonKey
+
+    internal val realtimeUrl: String
+        get() = "${baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")}/realtime/v1/websocket"
+
+    internal suspend fun validAccessToken(): String? = ensureValidAccessToken()
+
     suspend fun restoreSession(): GaanSessionInfo = withContext(Dispatchers.IO) {
         val prefs = context.dataStore.data.first()
         if (prefs[SupabaseDeviceIdKey].isNullOrBlank()) {
@@ -660,6 +668,26 @@ class SupabaseAuthManager @Inject constructor(
         val arr = json.parseToJsonElement(raw).jsonArray
         val first = arr.firstOrNull()?.jsonObject ?: return@withContext null
         json.decodeFromJsonElement(SupabaseUserDataRow.serializer(), first)
+    }
+
+    internal suspend fun getUserDataMeta(
+        userId: String,
+    ): Map<String, String> = withContext(Dispatchers.IO) {
+        val token = ensureValidAccessToken() ?: return@withContext emptyMap()
+        val raw = executeRequest(
+            method = "GET",
+            url = "$baseUrl/rest/v1/user_data?select=store_name,updated_at&user_id=eq.$userId&store_name=in.(library,listening-history,artist-meta-cache)",
+            accessToken = token,
+        )
+        val arr = json.parseToJsonElement(raw).jsonArray
+        val out = linkedMapOf<String, String>()
+        for (el in arr) {
+            val obj = el.jsonObject
+            val store = obj.str("store_name") ?: continue
+            val updated = obj.str("updated_at") ?: continue
+            out[store] = updated
+        }
+        out
     }
 
     internal suspend fun upsertUserDataRow(

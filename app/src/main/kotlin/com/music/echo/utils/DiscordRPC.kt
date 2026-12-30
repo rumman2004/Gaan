@@ -44,9 +44,9 @@ class DiscordRPC(
 ) {
     companion object {
         private const val PAUSE_IMAGE_URL =
-            "https://avatars.githubusercontent.com/u/258176326?s=200&v=4"
+            "https://raw.githubusercontent.com/rumman2004/Gaan/main/assets/Gaan.png"
         private const val APP_ICON_URL =
-            "https://avatars.githubusercontent.com/u/258176326?s=200&v=4"
+            "https://raw.githubusercontent.com/rumman2004/Gaan/main/assets/Gaan.png"
         private const val TAG = "DiscordRPC"
     }
 
@@ -287,7 +287,7 @@ class DiscordRPC(
         val button2UrlSource = context.dataStore[DiscordActivityButton2UrlSourceKey] ?: "custom"
         val button2CustomUrl =
             context.dataStore[DiscordActivityButton2CustomUrlKey]
-                ?: "https://github.com/EchoMusicApp/Echo-Music"
+                ?: "https://gaan.website"
 
         return buildList {
             if (button1Enabled) {

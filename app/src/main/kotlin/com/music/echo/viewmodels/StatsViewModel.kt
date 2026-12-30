@@ -77,8 +77,8 @@ class StatsViewModel @Inject constructor(
 
     private val artistCache = ConcurrentHashMap<String, ResolvedArtistMeta>()
     private val artistInFlight = Collections.synchronizedSet(mutableSetOf<String>())
-    private val deezerSemaphore = Semaphore(4)
-    private val ytmFallbackSemaphore = Semaphore(1)
+    private val deezerSemaphore = Semaphore(2)
+    private val ytmFallbackSemaphore = Semaphore(2)
     private val artistPrefs by lazy {
         context.getSharedPreferences("replay_artist_meta_cache", Context.MODE_PRIVATE)
     }
@@ -88,7 +88,7 @@ class StatsViewModel @Inject constructor(
     private fun loadCachedArtists(): Map<String, ResolvedArtistMeta> {
         val loaded = linkedMapOf<String, ResolvedArtistMeta>()
         runCatching {
-            val raw = artistPrefs.getString("entries", null) ?: return@runCatching
+            val raw = artistPrefs.getString("entries_v2", null) ?: return@runCatching
             val obj = JSONObject(raw)
             val now = System.currentTimeMillis()
             val ttlMs = 14L * 86_400_000L
@@ -114,7 +114,7 @@ class StatsViewModel @Inject constructor(
     private fun persistArtistCache(key: String, meta: ResolvedArtistMeta) {
         if (meta.thumb.isNullOrBlank() && meta.id.isNullOrBlank()) return
         runCatching {
-            val raw = artistPrefs.getString("entries", null)
+            val raw = artistPrefs.getString("entries_v2", null)
             val obj = if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
             obj.put(
                 key,
@@ -124,7 +124,7 @@ class StatsViewModel @Inject constructor(
                     put("at", System.currentTimeMillis())
                 },
             )
-            artistPrefs.edit().putString("entries", obj.toString()).apply()
+            artistPrefs.edit().putString("entries_v2", obj.toString()).apply()
         }
     }
 
@@ -133,7 +133,7 @@ class StatsViewModel @Inject constructor(
     init {
         if (supabaseAuthManager.session.value.isSignedInAccount) {
             viewModelScope.launch(Dispatchers.IO) {
-                supabaseSyncRepository.syncNow(isNewAccount = false, force = false)
+                supabaseSyncRepository.syncNow(isNewAccount = false, force = true)
             }
         }
     }
@@ -174,21 +174,33 @@ class StatsViewModel @Inject constructor(
         supabaseSyncRepository.cloudReplayBuckets,
         supabaseSyncRepository.syncedReplayDays,
         supabaseSyncRepository.syncedReplayHours,
-    ) { buckets, syncedDays, syncedHours ->
-        Triple(buckets, syncedDays, syncedHours)
+        supabaseSyncRepository.cloudImportedEventKeys,
+        supabaseSyncRepository.cloudArtistMeta,
+    ) { buckets, syncedDays, syncedHours, importedKeys, cloudArtists ->
+        CloudReplayState(buckets, syncedDays, syncedHours, importedKeys, cloudArtists)
     }
+
+    private data class CloudReplayState(
+        val buckets: List<ReplayBucket>,
+        val syncedDays: Map<String, Long>,
+        val syncedHours: Map<String, Long>,
+        val importedEventKeys: Set<String>,
+        val cloudArtistMeta: Map<String, iad1tya.echo.music.supabase.CloudArtistMetaRecord>,
+    )
 
     private val allTimeReplayFlow: StateFlow<ReplaySummaryUi> = combine(
         cloudReplayAndCheckpoints,
         database.events(),
         hideVideoFlow,
         _resolvedArtists,
-    ) { cloudTriple, events, hideVideos, artistMeta ->
+    ) { cloudState, events, hideVideos, artistMeta ->
         buildReplaySummary(
             period = ReplayPeriod.ALL,
-            buckets = cloudTriple.first,
-            syncedDays = cloudTriple.second,
-            syncedHours = cloudTriple.third,
+            buckets = cloudState.buckets,
+            syncedDays = cloudState.syncedDays,
+            syncedHours = cloudState.syncedHours,
+            importedEventKeys = cloudState.importedEventKeys,
+            cloudArtistMeta = cloudState.cloudArtistMeta,
             events = events,
             hideVideos = hideVideos,
             artistMeta = artistMeta,
@@ -207,30 +219,53 @@ class StatsViewModel @Inject constructor(
         database.events(),
         hideVideoFlow,
         _resolvedArtists,
-    ) { selectedPeriod, cloudTriple, events, hideVideos, artistMeta ->
-        buildReplaySummary(
+    ) { selectedPeriod, cloudState, events, hideVideos, artistMeta ->
+        val summary = buildReplaySummary(
             period = selectedPeriod,
-            buckets = cloudTriple.first,
-            syncedDays = cloudTriple.second,
-            syncedHours = cloudTriple.third,
+            buckets = cloudState.buckets,
+            syncedDays = cloudState.syncedDays,
+            syncedHours = cloudState.syncedHours,
+            importedEventKeys = cloudState.importedEventKeys,
+            cloudArtistMeta = cloudState.cloudArtistMeta,
             events = events,
             hideVideos = hideVideos,
             artistMeta = artistMeta,
         )
+        if (selectedPeriod == ReplayPeriod.ALL) {
+            summary
+        } else {
+            val allDays = allTimeReplayFlow.value.days
+            if (allDays.isNotEmpty()) {
+                val liveStreak = ReplayFormat.streakNow(allDays)
+                summary.copy(
+                    currentStreak = liveStreak.current,
+                    streakActiveToday = liveStreak.activeToday,
+                    longestStreak = maxOf(summary.longestStreak, liveStreak.best),
+                )
+            } else {
+                summary
+            }
+        }
     }.stateIn(viewModelScope, SharingStarted.Lazily, ReplaySummaryUi(period = ReplayPeriod.MONTH))
 
     init {
         viewModelScope.launch {
             replaySummary.collect { summary ->
+                val cloudArtists = supabaseSyncRepository.cloudArtistMeta.value
                 val toResolve = summary.artists
-                    .take(20)
+                    .take(25)
                     .filter { ar ->
                         val cleanName = ReplayFormat.cleanArtistName(ar.name)
                         val key = cleanName.lowercase()
+                        val cloudHit = cloudArtists[key]
+                        val needsRealPortrait = ar.isFallbackThumb ||
+                            ar.thumb.isNullOrBlank() ||
+                            ar.artistId?.startsWith("UC") != true
                         cleanName.isNotBlank() &&
                             !artistCache.containsKey(key) &&
                             !artistInFlight.contains(key) &&
-                            ar.thumb.isNullOrBlank()
+                            (cloudHit == null || cloudHit.thumb.isNullOrBlank()) &&
+                            needsRealPortrait
                     }
                 if (toResolve.isEmpty()) return@collect
 
@@ -248,69 +283,80 @@ class StatsViewModel @Inject constructor(
         if (artistCache.containsKey(key) || !artistInFlight.add(key)) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                // 1. Check Room ArtistEntity (case-insensitive)
-                val localArtist = runCatching { database.artistByName(name) }.getOrNull()
-                if (localArtist != null && !localArtist.thumbnailUrl.isNullOrBlank()) {
-                    val meta = ResolvedArtistMeta(id = localArtist.id, thumb = localArtist.thumbnailUrl)
+                // 1. Check Desktop/iOS synced `artist-meta-cache` from Supabase first
+                val cloudHit = supabaseSyncRepository.cloudArtistMeta.value[key]
+                if (cloudHit != null && !cloudHit.thumb.isNullOrBlank()) {
+                    val meta = ResolvedArtistMeta(id = cloudHit.id, thumb = cloudHit.thumb)
                     artistCache[key] = meta
                     persistArtistCache(key, meta)
                     _resolvedArtists.value = artistCache.toMap()
                     return@launch
                 }
 
-                var foundId = localArtist?.id ?: knownArtistId
-                var foundThumb = localArtist?.thumbnailUrl
+                // 2. Check Room ArtistEntity (case-insensitive) only when it has a real UC... YouTube channel ID
+                val localArtist = runCatching { database.artistByName(name) }.getOrNull()
+                val localUcId = localArtist?.id?.takeIf { it.startsWith("UC") }
+                var foundId = cloudHit?.id ?: localUcId ?: knownArtistId?.takeIf { it.startsWith("UC") }
+                var foundThumb = localArtist?.thumbnailUrl?.takeIf { localUcId != null && it.isNotBlank() }
 
-                // 2. Fast Deezer public artist portrait lookup (avoids YouTube /search 403 rate limits)
-                deezerSemaphore.withPermit {
-                    if (foundThumb.isNullOrBlank()) {
-                        foundThumb = fetchDeezerArtistThumb(name)
-                    }
-                }
-                if (!foundThumb.isNullOrBlank()) {
-                    val quickMeta = ResolvedArtistMeta(id = foundId, thumb = foundThumb)
-                    artistCache[key] = quickMeta
-                    persistArtistCache(key, quickMeta)
-                    if (localArtist != null && localArtist.thumbnailUrl.isNullOrBlank()) {
-                        runCatching { database.update(localArtist.copy(thumbnailUrl = foundThumb)) }
-                    }
+                if (foundThumb != null && foundId != null) {
+                    val meta = ResolvedArtistMeta(id = foundId, thumb = foundThumb)
+                    artistCache[key] = meta
+                    persistArtistCache(key, meta)
                     _resolvedArtists.value = artistCache.toMap()
                     return@launch
                 }
 
-                // 3. Direct YTM channel lookup if we have a real UC... ID and still need a photo
-                val directId = foundId?.takeIf { it.startsWith("UC") }
-                if (foundThumb.isNullOrBlank() && directId != null) {
+                // 3. Direct YTM channel lookup if we already have a UC... ID
+                if (foundThumb.isNullOrBlank() && foundId != null && foundId.startsWith("UC")) {
                     ytmFallbackSemaphore.withPermit {
-                        YouTube.artist(directId).onSuccess { artistPage ->
+                        YouTube.artist(foundId).onSuccess { artistPage ->
                             val rawPic = artistPage.artist.thumbnail
                             if (!rawPic.isNullOrBlank()) {
-                                foundThumb = rawPic
+                                foundThumb = rawPic.resize(544, 544)
                                 if (localArtist != null) {
                                     runCatching { database.update(localArtist, artistPage) }
                                 }
                             }
                         }
-                        delay(250)
+                        delay(150)
                     }
                 }
 
-                // 4. Gentle sequential YTM artist search fallback only when Deezer + direct lookup missed
-                if (foundThumb.isNullOrBlank()) {
+                // 4. YouTube Music artist search FIRST (matches Desktop `resolveArtistMeta` accuracy)
+                if (foundThumb.isNullOrBlank() || foundId.isNullOrBlank()) {
                     ytmFallbackSemaphore.withPermit {
                         YouTube.search(name, YouTube.SearchFilter.FILTER_ARTIST).onSuccess { res ->
                             val artists = res.items.filterIsInstance<ArtistItem>()
-                            val bestMatch = artists.firstOrNull { it.title.equals(name, ignoreCase = true) }
-                                ?: artists.firstOrNull {
-                                    it.title.contains(name, ignoreCase = true) || name.contains(it.title, ignoreCase = true)
-                                }
-                                ?: artists.firstOrNull()
+                            val bestMatch = artists.firstOrNull {
+                                ReplayFormat.cleanArtistName(it.title).equals(name, ignoreCase = true)
+                            } ?: artists.firstOrNull {
+                                val t = ReplayFormat.cleanArtistName(it.title)
+                                t.contains(name, ignoreCase = true) || name.contains(t, ignoreCase = true)
+                            } ?: artists.firstOrNull()
                             if (bestMatch != null) {
                                 foundId = foundId ?: bestMatch.id
-                                foundThumb = bestMatch.thumbnail
+                                if (foundThumb.isNullOrBlank()) {
+                                    foundThumb = bestMatch.thumbnail?.takeIf { it.isNotBlank() }?.resize(544, 544)
+                                }
+                                if (foundThumb != null) {
+                                    supabaseSyncRepository.cacheCloudArtistMeta(
+                                        rawName = name,
+                                        id = bestMatch.id,
+                                        displayName = bestMatch.title,
+                                        thumb = foundThumb,
+                                    )
+                                }
                             }
                         }
-                        delay(350)
+                        delay(200)
+                    }
+                }
+
+                // 5. Strict exact-name Deezer fallback ONLY when YouTube Music returned no photo
+                if (foundThumb.isNullOrBlank()) {
+                    deezerSemaphore.withPermit {
+                        foundThumb = fetchDeezerArtistThumb(name)
                     }
                 }
 
@@ -342,7 +388,6 @@ class StatsViewModel @Inject constructor(
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val data = JSONObject(body).optJSONArray("data") ?: return@runCatching null
             val normQuery = artistName.lowercase().replace(Regex("[^\\p{L}\\p{N}]"), "")
-            var bestPic: String? = null
             for (i in 0 until data.length()) {
                 val obj = data.optJSONObject(i) ?: continue
                 val candidateName = obj.optString("name").trim()
@@ -354,11 +399,8 @@ class StatsViewModel @Inject constructor(
                 if (normCand == normQuery) {
                     return@runCatching pic
                 }
-                if (bestPic == null && (normCand.contains(normQuery) || normQuery.contains(normCand))) {
-                    bestPic = pic
-                }
             }
-            bestPic
+            null
         } finally {
             conn.disconnect()
         }
@@ -369,6 +411,8 @@ class StatsViewModel @Inject constructor(
         buckets: List<ReplayBucket>,
         syncedDays: Map<String, Long>,
         syncedHours: Map<String, Long>,
+        importedEventKeys: Set<String>,
+        cloudArtistMeta: Map<String, iad1tya.echo.music.supabase.CloudArtistMetaRecord>,
         events: List<EventWithSong>,
         hideVideos: Boolean,
         artistMeta: Map<String, ResolvedArtistMeta>,
@@ -414,10 +458,13 @@ class StatsViewModel @Inject constructor(
                 (!hideVideos || !ev.song.song.isVideo)
         }
 
-        // Batch-imported sync events share the exact same second and/or aggregated multi-track playTime;
-        // exclude them from day/hour histograms so synced totals never stack onto the import day.
+        // Batch-imported sync events and recorded cloud-imported timestamps are already in cloudReplayBuckets;
+        // exclude them here so synced listening never stacks onto local Android stats or inflates today.
         val tsCounts = filteredEvents.groupingBy { it.event.timestamp.withNano(0) }.eachCount()
         val liveLocalEvents = filteredEvents.filter { ev ->
+            val epochMs = ev.event.timestamp.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            val eventKey = "${ev.song.id}@$epochMs"
+            if (eventKey in importedEventKeys) return@filter false
             val batchCluster = (tsCounts[ev.event.timestamp.withNano(0)] ?: 0) >= 3
             !batchCluster && ev.event.playTime in 1L..900_000L
         }
@@ -651,17 +698,41 @@ class StatsViewModel @Inject constructor(
             }
             for (h in 0 until 24) hours[h] = maxOf(hours[h], localHours[h])
             artistRawMap.putAll(localEventArtists)
-            if (artistRawMap.isEmpty()) {
-                for (s in songMap.values) {
-                    val ak = s.artist.lowercase()
-                    if (ak.isNotBlank()) {
-                        val prev = artistRawMap[ak]
-                        artistRawMap[ak] = prev?.copy(ms = prev.ms + s.ms, plays = prev.plays + s.plays)
-                            ?: ReplayUiArtist(s.artist, ms = s.ms, plays = s.plays)
-                    }
+            for (s in songMap.values) {
+                if (localEventSongs.containsKey(s.id)) continue
+                val ak = s.artist.lowercase()
+                if (ak.isNotBlank()) {
+                    val prev = artistRawMap[ak]
+                    val resolved = artistMeta[ak]
+                    artistRawMap[ak] = prev?.copy(
+                        ms = maxOf(prev.ms, s.ms),
+                        plays = maxOf(prev.plays, s.plays),
+                        artistId = prev.artistId ?: resolved?.id,
+                        thumb = prev.thumb ?: resolved?.thumb,
+                    ) ?: ReplayUiArtist(
+                        name = s.artist,
+                        artistId = resolved?.id,
+                        thumb = resolved?.thumb,
+                        ms = s.ms,
+                        plays = s.plays,
+                    )
                 }
             }
             albumMap.putAll(localEventAlbums)
+            for (s in songMap.values) {
+                if (localEventSongs.containsKey(s.id)) continue
+                val albumTitle = s.albumName?.takeIf { it.isNotBlank() } ?: continue
+                val alk = "${albumTitle.lowercase()}|${s.artist.lowercase()}"
+                if (!albumMap.containsKey(alk)) {
+                    albumMap[alk] = ReplayUiAlbum(
+                        name = albumTitle,
+                        artist = s.artist,
+                        thumb = s.thumb,
+                        ms = s.ms,
+                        plays = s.plays,
+                    )
+                }
+            }
         } else {
             // Merge local Room events into cloud buckets without inflating duplicate tracks
             for ((id, lSong) in localEventSongs) {
@@ -735,19 +806,25 @@ class StatsViewModel @Inject constructor(
             }
         }
 
-        // Split collab credits first, THEN enrich each credited artist with Room/YTM profile metadata
+        // Split collab credits first, THEN enrich each credited artist with Desktop/cloud artist-meta-cache + YTM profile metadata
         val creditedArtists = ReplayFormat.creditArtists(artistRawMap.values.toList()).map { ar ->
             val key = ar.name.lowercase()
+            val cloudMeta = cloudArtistMeta[key]
             val resolved = artistMeta[key]
             val localMeta = localArtistByName[key]
-            val realId = ar.artistId ?: resolved?.id ?: localMeta?.id
-            val realThumb = ar.thumb?.takeIf { it.isNotBlank() }
-                ?: resolved?.thumb?.takeIf { it.isNotBlank() }
-                ?: localMeta?.thumb?.takeIf { it.isNotBlank() }
+            val realId = resolved?.id
+                ?: cloudMeta?.id
+                ?: ar.artistId
+                ?: localMeta?.id
+            val realThumb = resolved?.thumb?.takeIf { it.isNotBlank() }
+                ?: cloudMeta?.thumb?.takeIf { it.isNotBlank() }
+                ?: ar.thumb?.takeIf { it.isNotBlank() }
+                ?: localMeta?.thumb?.takeIf { it.isNotBlank() && localMeta.id?.startsWith("UC") == true }
             val effectiveThumb = realThumb ?: songFallbackThumbByArtist[key]
             ar.copy(
                 artistId = realId,
                 thumb = effectiveThumb,
+                isFallbackThumb = realThumb == null,
             )
         }
         val sortedAlbums = albumMap.values.sortedWith(
@@ -766,7 +843,8 @@ class StatsViewModel @Inject constructor(
             localPlays,
         )
 
-        val (activeDaysCount, longestStreak) = ReplayFormat.streaks(days)
+        val (activeDaysCount, _) = ReplayFormat.streaks(days)
+        val streakStatus = ReplayFormat.streakNow(days, today)
         val bestDayEntry = days.entries
             .filter { it.value > 0L }
             .maxByOrNull { it.value }
@@ -789,7 +867,9 @@ class StatsViewModel @Inject constructor(
             uniqueArtists = creditedArtists.size,
             uniqueAlbums = sortedAlbums.size,
             activeDays = activeDaysCount,
-            longestStreak = longestStreak,
+            longestStreak = streakStatus.best,
+            currentStreak = streakStatus.current,
+            streakActiveToday = streakStatus.activeToday,
             peakHour = ReplayFormat.peakHour(hours.toList()),
             biggestDay = bestDayEntry,
         )

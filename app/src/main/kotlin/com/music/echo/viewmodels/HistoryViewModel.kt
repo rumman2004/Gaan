@@ -103,7 +103,7 @@ constructor(
             _isRefreshing.value = true
             try {
                 if (authManager.session.value.isSignedInAccount) {
-                    syncRepository.syncNow(isNewAccount = false)
+                    syncRepository.syncNow(isNewAccount = false, force = true)
                 }
                 YouTube.musicHistory().onSuccess {
                     historyPage.value = it

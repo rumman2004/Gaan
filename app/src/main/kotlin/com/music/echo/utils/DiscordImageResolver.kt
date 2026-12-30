@@ -42,17 +42,20 @@ object DiscordImageResolver {
         song: Song,
     ): ResolvedDiscordImages {
         val songId = song.song.id
-        getCachedImages(songId)?.let { cached ->
-            Timber.tag(TAG).d("Using cached images for song: %s", songId)
-            return cached
-        }
-
         val thumbnailUrl = song.thumbnailUrl?.asHttpUrl()
         val artistUrl =
             song.artists
                 .firstOrNull()
                 ?.thumbnailUrl
                 ?.asHttpUrl()
+        getCachedImages(songId)?.let { cached ->
+            val missingThumbNowPresent = cached.thumbnailOriginalUrl == null && thumbnailUrl != null
+            val missingArtistNowPresent = cached.artistOriginalUrl == null && artistUrl != null
+            if (!missingThumbNowPresent && !missingArtistNowPresent) {
+                Timber.tag(TAG).d("Using cached images for song: %s", songId)
+                return cached
+            }
+        }
         val thumbnail = thumbnailUrl
         val artist = artistUrl ?: thumbnail
 
@@ -94,7 +97,7 @@ object DiscordImageResolver {
             }
 
             "appicon" -> {
-                "https://avatars.githubusercontent.com/u/258176326?s=200&v=4"
+                "https://raw.githubusercontent.com/rumman2004/Gaan/main/assets/Gaan.png"
             }
 
             "custom" -> {

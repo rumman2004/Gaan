@@ -49,6 +49,7 @@ data class ReplayUiArtist(
     val name: String,
     val artistId: String? = null,
     val thumb: String? = null,
+    val isFallbackThumb: Boolean = false,
     val ms: Long,
     val plays: Long,
 )
@@ -85,6 +86,8 @@ data class ReplaySummaryUi(
     val uniqueAlbums: Int = 0,
     val activeDays: Int = 0,
     val longestStreak: Int = 0,
+    val currentStreak: Int = 0,
+    val streakActiveToday: Boolean = false,
     val peakHour: Int? = null,
     val biggestDay: Pair<LocalDate, Long>? = null,
 ) {
@@ -205,6 +208,31 @@ object ReplayFormat {
             }
         }
         return bestHour
+    }
+
+    data class StreakStatus(
+        val current: Int,
+        val best: Int,
+        val activeToday: Boolean,
+    )
+
+    fun streakNow(days: Map<String, Long>, today: LocalDate = LocalDate.now()): StreakStatus {
+        val listened = days.entries
+            .asSequence()
+            .filter { it.value > 0L }
+            .mapNotNull { runCatching { LocalDate.parse(it.key, isoFmt) }.getOrNull() }
+            .toSet()
+        if (listened.isEmpty()) return StreakStatus(current = 0, best = 0, activeToday = false)
+
+        val (_, best) = streaks(days)
+        val heardToday = today in listened
+        var cursor = if (heardToday) today else today.minusDays(1)
+        var current = 0
+        while (cursor in listened) {
+            current++
+            cursor = cursor.minusDays(1)
+        }
+        return StreakStatus(current = current, best = maxOf(best, current), activeToday = heardToday)
     }
 
     fun streaks(days: Map<String, Long>): Pair<Int, Int> {

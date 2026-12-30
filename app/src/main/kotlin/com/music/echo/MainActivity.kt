@@ -942,6 +942,35 @@ class MainActivity : ComponentActivity() {
 
 
 
+                val cloudReplayBuckets by supabaseSyncRepository.cloudReplayBuckets.collectAsState()
+                val cloudImportedEventKeys by supabaseSyncRepository.cloudImportedEventKeys.collectAsState()
+                val allLiveEvents by database.events().collectAsState(initial = emptyList())
+                val isPlayingForStreak by (playerConnection?.isPlaying
+                    ?: kotlinx.coroutines.flow.MutableStateFlow(false)).collectAsState()
+                val currentStreakDays = remember(cloudReplayBuckets, cloudImportedEventKeys, allLiveEvents, isPlayingForStreak) {
+                    val map = linkedMapOf<String, Long>()
+                    for (b in cloudReplayBuckets) {
+                        for ((d, ms) in b.days) {
+                            if (ms > 0L) map[d] = maxOf(map[d] ?: 0L, ms)
+                        }
+                    }
+                    val tsCounts = allLiveEvents.groupingBy { it.event.timestamp.withNano(0) }.eachCount()
+                    for (ev in allLiveEvents) {
+                        if (ev.song.song.isLocal || ev.song.song.id.startsWith("local:")) continue
+                        val epochMs = ev.event.timestamp.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                        if ("${ev.song.id}@$epochMs" in cloudImportedEventKeys) continue
+                        if ((tsCounts[ev.event.timestamp.withNano(0)] ?: 0) >= 3) continue
+                        if (ev.event.playTime !in 1L..900_000L) continue
+                        val d = ev.event.timestamp.toLocalDate().toString()
+                        map[d] = maxOf(map[d] ?: 0L, ev.event.playTime)
+                    }
+                    if (isPlayingForStreak) {
+                        val todayStr = java.time.LocalDate.now().toString()
+                        map[todayStr] = maxOf(map[todayStr] ?: 0L, 1L)
+                    }
+                    iad1tya.echo.music.stats.ReplayFormat.streakNow(map).current
+                }
+
                 val pauseListenHistory by rememberPreference(PauseListenHistoryKey, defaultValue = false)
                 val eventCount by database.eventCount().collectAsState(initial = 0)
                 val showHistoryButton = remember(pauseListenHistory, eventCount) {
@@ -1041,6 +1070,29 @@ class MainActivity : ComponentActivity() {
                                             }
                                         },
                                         actions = {
+                                            if (navBackStackEntry?.destination?.route == Screens.Home.route && currentStreakDays > 0) {
+                                                Surface(
+                                                    onClick = { navController.navigate("stats") },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = Color(0xFFFF6D00).copy(alpha = 0.16f),
+                                                    border = androidx.compose.foundation.BorderStroke(
+                                                        1.dp,
+                                                        Color(0xFFFF8F00).copy(alpha = 0.42f),
+                                                    ),
+                                                    modifier = Modifier.padding(end = 4.dp),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "🔥 ${currentStreakDays}d",
+                                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                            color = Color(0xFFFFAB40),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             if (showHistoryButton) {
                                                 IconButton(onClick = { navController.navigate("history") }) {
                                                     Icon(

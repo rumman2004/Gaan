@@ -486,7 +486,7 @@ private fun SpotifyCollectionHero(
             Text(
                 text = when {
                     !problem.isNullOrBlank() -> problem
-                    isConnected -> "$playlistCount ${if (playlistCount == 1) "playlist" else "playlists"} matched to YouTube Music"
+                    isConnected -> "$playlistCount ${if (playlistCount == 1) "playlist" else "playlists"} matched to Gaan Music"
                     else -> "Sign in to Spotify to view your playlists and Liked Songs matched live."
                 },
                 style = MaterialTheme.typography.bodyMedium,

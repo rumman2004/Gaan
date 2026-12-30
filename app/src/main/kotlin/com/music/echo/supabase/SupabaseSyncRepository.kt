@@ -94,12 +94,24 @@ class SupabaseSyncRepository @Inject constructor(
     private var lastRemoteLibraryUpdatedAt: String? = null
     @Volatile
     private var lastRemoteReplayUpdatedAt: String? = null
+    @Volatile
+    private var lastRemoteArtistMetaUpdatedAt: String? = null
+    @Volatile
+    private var artistMetaDirty = false
+
+    private val pendingLocalArtistMeta = java.util.concurrent.ConcurrentHashMap<String, CloudArtistMetaRecord>()
 
     private var observerStarted = false
     private var observerJob: Job? = null
+    private var realtimeJob: Job? = null
     private var livePollJob: Job? = null
 
     private val localMutationSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    private val remoteChangeSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+    private val realtimeClient = SupabaseRealtimeClient(authManager) {
+        remoteChangeSignal.tryEmit(Unit)
+    }
 
     private val _syncStatus = MutableStateFlow(CloudSyncStatus())
     val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
@@ -121,6 +133,37 @@ class SupabaseSyncRepository @Inject constructor(
 
     private val _syncedReplayHours = MutableStateFlow<Map<String, Long>>(emptyMap())
     val syncedReplayHours: StateFlow<Map<String, Long>> = _syncedReplayHours.asStateFlow()
+
+    private val _cloudImportedEventKeys = MutableStateFlow<Set<String>>(emptySet())
+    val cloudImportedEventKeys: StateFlow<Set<String>> = _cloudImportedEventKeys.asStateFlow()
+
+    private val _cloudArtistMeta = MutableStateFlow<Map<String, CloudArtistMetaRecord>>(emptyMap())
+    val cloudArtistMeta: StateFlow<Map<String, CloudArtistMetaRecord>> = _cloudArtistMeta.asStateFlow()
+
+    fun cacheCloudArtistMeta(
+        rawName: String,
+        id: String?,
+        displayName: String?,
+        thumb: String?,
+    ) {
+        val key = cleanMetaKey(rawName)
+        val cleanId = id?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val cleanThumb = thumb?.trim()?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() }
+        val rec = CloudArtistMetaRecord(
+            id = cleanId,
+            name = displayName?.trim()?.takeIf { it.isNotBlank() },
+            thumb = cleanThumb,
+            resolvedAt = System.currentTimeMillis(),
+        )
+        pendingLocalArtistMeta[key] = rec
+        val mergedMap = LinkedHashMap(_cloudArtistMeta.value)
+        mergedMap[key] = rec
+        _cloudArtistMeta.value = mergedMap
+        artistMetaDirty = true
+        if (authManager.session.value.isSignedInAccount) {
+            localMutationSignal.tryEmit(Unit)
+        }
+    }
 
     fun startAutoSync() {
         if (observerStarted) return
@@ -152,6 +195,9 @@ class SupabaseSyncRepository @Inject constructor(
 
             val session = authManager.restoreSession()
             if (session.isSignedInAccount) {
+                if (isForeground) {
+                    session.userId?.let { realtimeClient.start(it) }
+                }
                 syncNow(isNewAccount = false, force = true)
             }
         }
@@ -165,12 +211,26 @@ class SupabaseSyncRepository @Inject constructor(
                     syncNow(isNewAccount = false, force = true)
                 }
         }
+
+        realtimeJob?.cancel()
+        realtimeJob = scope.launch {
+            remoteChangeSignal
+                .debounce(250L)
+                .collectLatest {
+                    if (!authManager.session.value.isSignedInAccount) return@collectLatest
+                    syncNow(isNewAccount = false, force = true)
+                }
+        }
     }
 
     fun setAppForeground(foreground: Boolean) {
         isForeground = foreground
         if (!observerStarted) startAutoSync()
         if (foreground) {
+            val session = authManager.session.value
+            if (session.isSignedInAccount && !session.userId.isNullOrBlank()) {
+                realtimeClient.start(session.userId)
+            }
             scope.launch {
                 if (authManager.session.value.isSignedInAccount) {
                     val now = System.currentTimeMillis()
@@ -182,6 +242,7 @@ class SupabaseSyncRepository @Inject constructor(
             }
             startForegroundPolling()
         } else {
+            realtimeClient.stop()
             livePollJob?.cancel()
             livePollJob = null
         }
@@ -193,8 +254,23 @@ class SupabaseSyncRepository @Inject constructor(
             while (isActive && isForeground) {
                 delay(LIVE_SYNC_POLL_MS)
                 if (!isForeground) break
-                if (authManager.session.value.isSignedInAccount) {
+                val session = authManager.session.value
+                val userId = session.userId
+                if (session.isSignedInAccount && !userId.isNullOrBlank()) {
                     lastPollAttemptMs = System.currentTimeMillis()
+                    // Lightweight metadata check (~150 bytes) — only pull full rows when timestamps differ or local is dirty
+                    val meta = runCatching { authManager.getUserDataMeta(userId) }.getOrNull()
+                    if (meta != null && !localDirty && !artistMetaDirty && lastRemoteLibraryUpdatedAt != null) {
+                        val libUpdated = meta[STORE_LIBRARY]
+                        val replayUpdated = meta[STORE_LISTENING_HISTORY]
+                        val artistMetaUpdated = meta[STORE_ARTIST_META]
+                        if (timestampsMatch(libUpdated, lastRemoteLibraryUpdatedAt) &&
+                            timestampsMatch(replayUpdated, lastRemoteReplayUpdatedAt) &&
+                            timestampsMatch(artistMetaUpdated, lastRemoteArtistMetaUpdatedAt)
+                        ) {
+                            continue
+                        }
+                    }
                     syncNow(isNewAccount = false, force = false)
                 }
             }
@@ -205,6 +281,10 @@ class SupabaseSyncRepository @Inject constructor(
         if (!session.isSignedInAccount) return
         lastRemoteLibraryUpdatedAt = null
         lastRemoteReplayUpdatedAt = null
+        lastRemoteArtistMetaUpdatedAt = null
+        if (isForeground) {
+            session.userId?.let { realtimeClient.start(it) }
+        }
         syncNow(isNewAccount = session.isNewAccount, force = true)
     }
 
@@ -234,17 +314,23 @@ class SupabaseSyncRepository @Inject constructor(
                     val remoteReplayRow = runCatching {
                         authManager.getUserDataRow(userId, STORE_LISTENING_HISTORY)
                     }.getOrNull()
+                    val remoteArtistMetaRow = runCatching {
+                        authManager.getUserDataRow(userId, STORE_ARTIST_META)
+                    }.getOrNull()
 
                     val remoteLibUpdated = remoteRow?.updated_at
                     val remoteReplayUpdated = remoteReplayRow?.updated_at
+                    val remoteArtistMetaUpdated = remoteArtistMetaRow?.updated_at
 
                     // Fast no-op exit on background polls when neither side changed
                     if (!force &&
                         !dirtyBeforePull &&
+                        !artistMetaDirty &&
                         isSameUser &&
                         remoteLibUpdated != null &&
                         timestampsMatch(remoteLibUpdated, lastRemoteLibraryUpdatedAt) &&
                         timestampsMatch(remoteReplayUpdated, lastRemoteReplayUpdatedAt) &&
+                        timestampsMatch(remoteArtistMetaUpdated, lastRemoteArtistMetaUpdatedAt) &&
                         (_cloudLiked.value.isNotEmpty() || _cloudHistory.value.isNotEmpty() || prevSnapshot.playlistIds.isNotEmpty())
                     ) {
                         val idleStatus = _syncStatus.value.copy(state = CloudSyncState.IDLE, lastError = null)
@@ -252,9 +338,12 @@ class SupabaseSyncRepository @Inject constructor(
                         return@withLock Result.success(idleStatus)
                     }
 
+                    val prevCloudImported = if (isSameUser) prevSnapshot.cloudImportedEventKeys else emptySet()
+                    _cloudImportedEventKeys.value = prevCloudImported
+
                     // Read current local state from Room (all user playlists including unbookmarked old local ones)
                     val localData = readLocalSyncableState(nowMs)
-                    val localReplayData = buildLocalReplayMonthMap()
+                    val localReplayData = buildLocalReplayMonthMap(prevCloudImported)
 
                     // Only record deletions if we're continuing the SAME account on v2+ canonical key snapshots
                     val isLegacySnapshotUpgrade = isSameUser && prevSnapshot.snapshotVersion < 2
@@ -317,15 +406,24 @@ class SupabaseSyncRepository @Inject constructor(
 
                     // Apply remote-merged records into Room without triggering echo sync
                     var roomMutated = false
+                    val addedEventKeys = LinkedHashSet<String>(prevCloudImported)
                     applyingRemote.set(true)
                     try {
-                        roomMutated = applyMergedStateToRoom(merged, localData, aggregatedReplay, nowMs)
+                        val applyResult = applyMergedStateToRoom(merged, localData, aggregatedReplay, nowMs)
+                        roomMutated = applyResult.first
+                        addedEventKeys.addAll(applyResult.second)
                     } finally {
                         if (roomMutated) {
                             lastRemoteApplyEndMs = System.currentTimeMillis()
                         }
                         applyingRemote.set(false)
                     }
+                    val trimmedImportedKeys = if (addedEventKeys.size > MAX_IMPORTED_EVENT_KEYS) {
+                        addedEventKeys.toList().takeLast(MAX_IMPORTED_EVENT_KEYS).toSet()
+                    } else {
+                        addedEventKeys.toSet()
+                    }
+                    _cloudImportedEventKeys.value = trimmedImportedKeys
 
                     // Push merged library & listening-history back to Supabase only when data actually differs, local changed, or cloud deletionSync lacks schema=1
                     val remoteDeletionSchemaOk = (remoteState?.get("deletionSync") as? JsonObject)
@@ -346,6 +444,7 @@ class SupabaseSyncRepository @Inject constructor(
                             payload = payloadToPush,
                             updatedAtIso = iso,
                         )
+                        realtimeClient.sendSyncPing(STORE_LIBRARY)
                     }
 
                     val shouldPushReplay =
@@ -363,18 +462,49 @@ class SupabaseSyncRepository @Inject constructor(
                                 payload = replayEnvelope,
                                 updatedAtIso = iso,
                             )
+                            realtimeClient.sendSyncPing(STORE_LISTENING_HISTORY)
                         } catch (err: Throwable) {
                             if (err is CancellationException) throw err
                             Timber.tag("SupabaseSync").w(err, "listening-history sync failed")
                         }
                     }
 
+                    val remoteArtistMetaMap = parseArtistMetaCache(remoteArtistMetaRow?.payload?.get("state") as? JsonObject)
+                    val mergedArtistMeta = mergeArtistMetaMaps(
+                        existing = if (isSameUser) _cloudArtistMeta.value else emptyMap(),
+                        remote = remoteArtistMetaMap,
+                        localPending = pendingLocalArtistMeta,
+                    )
+                    _cloudArtistMeta.value = mergedArtistMeta
+
+                    val shouldPushArtistMeta =
+                        artistMetaDirty && pendingLocalArtistMeta.isNotEmpty()
+                    var nextArtistMetaUpdatedAt = remoteArtistMetaUpdated
+                    if (shouldPushArtistMeta) {
+                        runCatching {
+                            val artistEnvelope = buildArtistMetaEnvelope(mergedArtistMeta)
+                            val iso = Instant.ofEpochMilli(nowMs).toString()
+                            nextArtistMetaUpdatedAt = authManager.upsertUserDataRow(
+                                userId = userId,
+                                storeName = STORE_ARTIST_META,
+                                payload = artistEnvelope,
+                                updatedAtIso = iso,
+                            )
+                            pendingLocalArtistMeta.clear()
+                            artistMetaDirty = false
+                            realtimeClient.sendSyncPing(STORE_ARTIST_META)
+                        }.onFailure { err ->
+                            Timber.tag("SupabaseSync").w(err, "artist-meta-cache sync failed")
+                        }
+                    }
+
                     localDirty = false
                     lastRemoteLibraryUpdatedAt = nextLibUpdatedAt
                     lastRemoteReplayUpdatedAt = nextReplayUpdatedAt
+                    lastRemoteArtistMetaUpdatedAt = nextArtistMetaUpdatedAt
 
                     val updatedSnapshot = LocalSyncSnapshot(
-                        snapshotVersion = 3,
+                        snapshotVersion = 4,
                         lastUserId = userId,
                         likedIds = merged.liked.map { it.id }.toSet(),
                         historyIds = merged.history.map { it.id }.toSet(),
@@ -386,6 +516,7 @@ class SupabaseSyncRepository @Inject constructor(
                         syncedReplayTrackMs = replayMergeResult.syncedTracks,
                         syncedReplayArtistMs = replayMergeResult.syncedArtists,
                         syncedReplayAlbumMs = replayMergeResult.syncedAlbums,
+                        cloudImportedEventKeys = trimmedImportedKeys,
                     )
                     saveSnapshot(updatedSnapshot)
 
@@ -845,9 +976,10 @@ class SupabaseSyncRepository @Inject constructor(
         localBefore: LocalLibraryState,
         replayTracks: List<ReplayTrackRecord>,
         nowMs: Long,
-    ): Boolean {
+    ): Pair<Boolean, Set<String>> {
         val now = LocalDateTime.now()
         var mutated = false
+        val importedKeys = LinkedHashSet<String>()
         database.withTransaction {
             // 1. Apply Liked Songs (preserve newest-first timestamps and avoid identical timestamp collisions)
             val mergedLikedIds = merged.liked.map { it.id }.toSet()
@@ -893,22 +1025,32 @@ class SupabaseSyncRepository @Inject constructor(
                 }
             }
 
-            // 2. Apply Listening History & Replay (only insert tracks missing from local history)
-            val localHistoryIds = localBefore.history.map { it.id }.toMutableSet()
+            // 2. Apply Listening History & Replay (insert missing tracks AND bubble up newer cloud plays from Desktop/iOS)
+            val latestLocalTsBySongId = LinkedHashMap<String, Long>()
+            for (t in localBefore.history) {
+                val cur = latestLocalTsBySongId[t.id] ?: 0L
+                if (t.addedAt > cur) latestLocalTsBySongId[t.id] = t.addedAt
+            }
             for (track in merged.history.reversed()) {
                 if (getSongById(track.id) == null) {
                     insert(track.toMediaMetadata(liked = track.id in mergedLikedIds, likedDate = null))
                     mutated = true
                 }
-                if (localHistoryIds.add(track.id)) {
-                    val ts = normalizeEpochMillis(track.addedAt, nowMs, nowMs)
+                val rawTs = track.addedAt
+                val ts = if (rawTs > 0L) normalizeEpochMillis(rawTs, nowMs, nowMs) else 1_700_000_000_000L
+                val existingTs = latestLocalTsBySongId[track.id]
+                val isNewPlayFromCloud = existingTs == null || (rawTs > 0L && ts > existingTs + 10_000L && ts <= nowMs + 60_000L)
+                if (isNewPlayFromCloud) {
+                    val eventTime = ts.toLocalDateTimeOr(now)
                     insert(
                         Event(
                             songId = track.id,
-                            timestamp = ts.toLocalDateTimeOr(now),
+                            timestamp = eventTime,
                             playTime = (track.duration.coerceAtLeast(30)) * 1000L,
                         )
                     )
+                    latestLocalTsBySongId[track.id] = ts
+                    importedKeys += "${track.id}@${eventTime.toEpochMillis()}"
                     mutated = true
                 }
             }
@@ -935,15 +1077,21 @@ class SupabaseSyncRepository @Inject constructor(
                     update(existing.song.copy(totalPlayTime = replay.ms))
                     mutated = true
                 }
-                if (localHistoryIds.add(replay.id)) {
-                    val ts = normalizeEpochMillis(replay.lastAt, nowMs, nowMs)
+                val rawTs = replay.lastAt
+                val ts = if (rawTs > 0L) normalizeEpochMillis(rawTs, nowMs, nowMs) else 1_700_000_000_000L
+                val existingTs = latestLocalTsBySongId[replay.id]
+                val isNewReplayFromCloud = existingTs == null || (rawTs > 0L && ts > existingTs + 10_000L && ts <= nowMs + 60_000L)
+                if (isNewReplayFromCloud) {
+                    val eventTime = ts.toLocalDateTimeOr(now)
                     insert(
                         Event(
                             songId = replay.id,
-                            timestamp = ts.toLocalDateTimeOr(now),
+                            timestamp = eventTime,
                             playTime = replay.ms.coerceAtLeast(30_000L),
                         )
                     )
+                    latestLocalTsBySongId[replay.id] = ts
+                    importedKeys += "${replay.id}@${eventTime.toEpochMillis()}"
                     mutated = true
                 }
             }
@@ -1010,7 +1158,7 @@ class SupabaseSyncRepository @Inject constructor(
                 }
             }
         }
-        return mutated
+        return mutated to importedKeys
     }
 
     private fun buildCloudEnvelope(merged: MergedLibraryState): JsonObject =
@@ -1179,7 +1327,9 @@ class SupabaseSyncRepository @Inject constructor(
         val syncedAlbums: Map<String, Long>,
     )
 
-    private suspend fun buildLocalReplayMonthMap(): Map<String, LocalMonthAccum> {
+    private suspend fun buildLocalReplayMonthMap(
+        cloudImportedKeys: Set<String> = emptySet(),
+    ): Map<String, LocalMonthAccum> {
         val allEvents = database.events().first()
         if (allEvents.isEmpty()) return emptyMap()
 
@@ -1187,6 +1337,8 @@ class SupabaseSyncRepository @Inject constructor(
         val liveEvents = allEvents.filter { ev ->
             val song = ev.song
             if (song.song.isLocal || song.song.id.startsWith("local:")) return@filter false
+            val eventKey = "${song.id}@${ev.event.timestamp.toEpochMillis()}"
+            if (eventKey in cloudImportedKeys) return@filter false
             val batchCluster = (tsCounts[ev.event.timestamp.withNano(0)] ?: 0) >= 3
             !batchCluster && ev.event.playTime in 1L..900_000L
         }
@@ -1672,16 +1824,91 @@ class SupabaseSyncRepository @Inject constructor(
         return false
     }
 
+    private fun cleanMetaKey(raw: String): String =
+        raw.replace(INVISIBLE_CHARS_RE, "").trim().lowercase()
+
+    private fun parseArtistMetaCache(state: JsonObject?): Map<String, CloudArtistMetaRecord> {
+        val byName = state?.get("byName") as? JsonObject ?: return emptyMap()
+        val out = linkedMapOf<String, CloudArtistMetaRecord>()
+        for ((rawKey, el) in byName) {
+            val key = cleanMetaKey(rawKey)
+            if (key.isBlank()) continue
+            val obj = el as? JsonObject ?: continue
+            val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: continue
+            val resolvedAt = obj["resolvedAt"]?.jsonPrimitive?.longOrNull ?: 0L
+            val rec = CloudArtistMetaRecord(
+                id = id,
+                name = obj.str("name"),
+                thumb = obj.str("thumb")?.let(::sanitizeHttpsUrl)?.takeIf { it.isNotBlank() },
+                resolvedAt = resolvedAt,
+            )
+            val prev = out[key]
+            if (prev == null || rec.resolvedAt > prev.resolvedAt) {
+                out[key] = rec
+            }
+        }
+        return out
+    }
+
+    private fun mergeArtistMetaMaps(
+        existing: Map<String, CloudArtistMetaRecord>,
+        remote: Map<String, CloudArtistMetaRecord>,
+        localPending: Map<String, CloudArtistMetaRecord>,
+    ): Map<String, CloudArtistMetaRecord> {
+        val combined = linkedMapOf<String, CloudArtistMetaRecord>()
+        for (source in listOf(existing, remote, localPending)) {
+            for ((key, rec) in source) {
+                val cur = combined[key]
+                if (cur == null || rec.resolvedAt >= cur.resolvedAt) {
+                    combined[key] = if (cur != null && rec.thumb.isNullOrBlank()) {
+                        rec.copy(thumb = cur.thumb)
+                    } else {
+                        rec
+                    }
+                }
+            }
+        }
+        if (combined.size <= MAX_ARTIST_META_ENTRIES) return combined
+        return combined.entries
+            .sortedByDescending { it.value.resolvedAt }
+            .take(MAX_ARTIST_META_ENTRIES)
+            .associate { it.key to it.value }
+    }
+
+    private fun buildArtistMetaEnvelope(map: Map<String, CloudArtistMetaRecord>): JsonObject =
+        buildJsonObject {
+            put("version", 1)
+            put("state", buildJsonObject {
+                put("byName", buildJsonObject {
+                    map.entries
+                        .sortedByDescending { it.value.resolvedAt }
+                        .take(MAX_ARTIST_META_ENTRIES)
+                        .forEach { (key, rec) ->
+                            put(key, buildJsonObject {
+                                put("id", rec.id)
+                                rec.name?.let { put("name", it) }
+                                put("thumb", rec.thumb.orEmpty())
+                                put("resolvedAt", rec.resolvedAt)
+                            })
+                        }
+                })
+            })
+        }
+
     companion object {
         private const val STORE_LIBRARY = "library"
         private const val STORE_LISTENING_HISTORY = "listening-history"
-        private const val PUSH_DEBOUNCE_MS = 1_500L
+        private const val STORE_ARTIST_META = "artist-meta-cache"
+        private const val PUSH_DEBOUNCE_MS = 1_000L
         private const val ECHO_GUARD_MS = 350L
-        private const val LIVE_SYNC_POLL_MS = 12_000L
-        private const val RESUME_SYNC_MIN_GAP_MS = 4_000L
+        private const val LIVE_SYNC_POLL_MS = 4_000L
+        private const val RESUME_SYNC_MIN_GAP_MS = 2_500L
         private const val MAX_HISTORY_SYNC = 200
         private const val MAX_PLAYLIST_SONGS_SYNC = 400
+        private const val MAX_IMPORTED_EVENT_KEYS = 800
+        private const val MAX_ARTIST_META_ENTRIES = 400
         private const val TOMBSTONE_LIMIT = 512
+        private val INVISIBLE_CHARS_RE = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
         private val MANAGED_LIBRARY_KEYS = setOf("liked", "history", "playlists", "deletionSync")
     }
 }

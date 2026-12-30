@@ -92,6 +92,7 @@ import android.os.Looper
 import android.widget.Toast
 import iad1tya.echo.music.constants.DiscordActivityNameKey
 import iad1tya.echo.music.constants.DiscordActivityTypeKey
+import iad1tya.echo.music.constants.DiscordShowWhenPausedKey
 import iad1tya.echo.music.constants.DiscordTokenKey
 import iad1tya.echo.music.constants.EnableDiscordRPCKey
 import iad1tya.echo.music.constants.EnableLastFMScrobblingKey
@@ -134,11 +135,14 @@ import java.net.InetAddress
 import java.net.Inet4Address
 import java.net.Inet6Address
 import iad1tya.echo.music.db.MusicDatabase
+import iad1tya.echo.music.db.entities.AlbumEntity
+import iad1tya.echo.music.db.entities.ArtistEntity
 import iad1tya.echo.music.db.entities.Event
 import iad1tya.echo.music.db.entities.FormatEntity
 import iad1tya.echo.music.db.entities.LyricsEntity
 import iad1tya.echo.music.db.entities.RelatedSongMap
 import iad1tya.echo.music.db.entities.Song
+import iad1tya.echo.music.db.entities.SongEntity
 import iad1tya.echo.music.di.DownloadCache
 import iad1tya.echo.music.di.PlayerCache
 import iad1tya.echo.music.eq.EqualizerService
@@ -780,6 +784,32 @@ class MusicService :
                 .map { it[iad1tya.echo.music.constants.ListenBrainzTokenKey] ?: "" }
                 .distinctUntilChanged()
                 .collect { listenBrainzToken = it }
+        }
+
+        var isFirstDiscordPrefEmit = true
+        scope.launch {
+            dataStore.data
+                .map {
+                    Triple(
+                        it[DiscordTokenKey] ?: "",
+                        it[EnableDiscordRPCKey] ?: true,
+                        it[DiscordShowWhenPausedKey] ?: false,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { (token, enabled, showPaused) ->
+                    if (isFirstDiscordPrefEmit) {
+                        isFirstDiscordPrefEmit = false
+                        return@collect
+                    }
+                    if (!enabled || token.isBlank()) {
+                        DiscordPresenceManager.stop()
+                        lastPresenceToken = null
+                    } else if (player.isPlaying || showPaused) {
+                        DiscordPresenceManager.resetFailureCount()
+                        ensurePresenceManager(forceUpdate = true)
+                    }
+                }
         }
 
         var isFirstQualityEmit = true
@@ -2298,20 +2328,22 @@ class MusicService :
             }
             if (!player.isPlaying && !events.containsAny(Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                 scope.launch {
-                    DiscordPresenceManager.stop()
+                    val showWhenPaused = dataStore.get(DiscordShowWhenPausedKey, false)
+                    if (showWhenPaused && player.currentMediaItem != null) {
+                        ensurePresenceManager(forceUpdate = true)
+                    } else {
+                        DiscordPresenceManager.stop()
+                    }
                 }
             }
         }
 
         
         if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED) && player.isPlaying) {
-            val mediaId = player.currentMetadata?.id
-            if (mediaId != null) {
+            if (player.currentMetadata?.id != null || player.currentMediaItem?.mediaId != null) {
                 scope.launch {
-                    
-                    database.song(mediaId).first()?.let { song ->
-                        ensurePresenceManager()
-                    }
+                    DiscordPresenceManager.resetFailureCount()
+                    ensurePresenceManager(forceUpdate = true)
                 }
             }
         }
@@ -2971,21 +3003,50 @@ class MusicService :
     }
 
     private fun currentPresenceSong(): Song? {
-        val mediaId = player.currentMediaItem?.mediaId ?: return null
-        return runBlocking(Dispatchers.IO) { database.song(mediaId).firstOrNull() }
+        val meta = player.currentMetadata ?: currentMediaMetadata.value
+        val mediaId = player.currentMediaItem?.mediaId ?: meta?.id ?: return null
+        val dbSong = runBlocking(Dispatchers.IO) { database.song(mediaId).firstOrNull() }
+        if (dbSong != null) {
+            if (dbSong.song.thumbnailUrl.isNullOrBlank() && !meta?.thumbnailUrl.isNullOrBlank()) {
+                return dbSong.copy(song = dbSong.song.copy(thumbnailUrl = meta?.thumbnailUrl))
+            }
+            return dbSong
+        }
+        val m = meta ?: return null
+        return Song(
+            song = SongEntity(
+                id = m.id,
+                title = m.title,
+                duration = m.duration,
+                thumbnailUrl = m.thumbnailUrl,
+                albumId = m.album?.id,
+                albumName = m.album?.title,
+                explicit = m.explicit,
+                isLocal = m.id.startsWith("local:"),
+            ),
+            artists = m.artists.mapIndexed { idx, ar ->
+                ArtistEntity(
+                    id = ar.id ?: "LOCAL_ARTIST_${m.id}_$idx",
+                    name = ar.name,
+                    thumbnailUrl = null,
+                )
+            },
+            album = m.album?.let {
+                AlbumEntity(
+                    id = it.id,
+                    title = it.title,
+                    songCount = 1,
+                    duration = m.duration,
+                    thumbnailUrl = m.thumbnailUrl,
+                )
+            },
+        )
     }
 
-    private fun ensurePresenceManager() {
-        if (DiscordPresenceManager.lastRpcStartTime != null && lastPresenceToken != null) {
-            if (dataStore.get(EnableDiscordRPCKey, true) && dataStore.get(DiscordTokenKey, "").isNotBlank()) {
-                DiscordPresenceManager.restart()
-            }
-            return
-        }
-
+    private fun ensurePresenceManager(forceUpdate: Boolean = false) {
         scope.launch {
             if (!dataStore.get(EnableDiscordRPCKey, true)) {
-                if (DiscordPresenceManager.lastRpcStartTime != null) {
+                if (DiscordPresenceManager.isRunning()) {
                     try { DiscordPresenceManager.stop() } catch (_: Exception) {}
                     lastPresenceToken = null
                 }
@@ -2994,14 +3055,17 @@ class MusicService :
 
             val key = dataStore.get(DiscordTokenKey, "")
             if (key.isBlank()) {
-                if (DiscordPresenceManager.lastRpcStartTime != null) {
+                if (DiscordPresenceManager.isRunning()) {
                     try { DiscordPresenceManager.stop() } catch (_: Exception) {}
                     lastPresenceToken = null
                 }
                 return@launch
             }
 
-            if (DiscordPresenceManager.lastRpcStartTime != null && lastPresenceToken == key) {
+            if (DiscordPresenceManager.isRunning() && lastPresenceToken == key) {
+                if (forceUpdate) {
+                    DiscordPresenceManager.restart()
+                }
                 return@launch
             }
 

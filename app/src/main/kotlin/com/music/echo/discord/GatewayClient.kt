@@ -48,6 +48,9 @@ class GatewayClient {
     var onError: ((Throwable) -> Unit)? = null
     var onDebug: ((String) -> Unit)? = null
 
+    val isConnected: Boolean
+        get() = !closed && wsSession != null
+
     val latency: Int get() = ping
 
     suspend fun connect(accessToken: String) {
@@ -73,6 +76,7 @@ class GatewayClient {
             Request
                 .Builder()
                 .url(url)
+                .header("User-Agent", GatewayDefaults.USER_AGENT)
                 .build()
 
         wsSession =
@@ -115,6 +119,13 @@ class GatewayClient {
                         response: Response?,
                     ) {
                         response?.close()
+                        closed = true
+                        wsSession = null
+                        stopHeartbeat()
+                        helloTimerJob?.cancel()
+                        if (!ready.isCompleted) {
+                            ready.completeExceptionally(t)
+                        }
                         onError?.invoke(t)
                     }
                 },
@@ -163,9 +174,10 @@ class GatewayClient {
         stopHeartbeat()
         helloTimerJob?.cancel()
         processingJob?.cancel()
+        val session = wsSession
+        wsSession = null
         scope.launch {
-            wsSession?.close(1000, "Client disconnect")
-            wsSession = null
+            session?.close(1000, "Client disconnect")
             httpClient?.dispatcher?.executorService?.shutdown()
             httpClient = null
         }
@@ -175,16 +187,23 @@ class GatewayClient {
         op: Int,
         d: Any?,
     ): Boolean {
+        if (closed) return false
         val session = wsSession ?: return false
-        scope.launch {
-            try {
-                val jsonStr = buildJsonString(op, d)
-                session.send(jsonStr)
-            } catch (e: Exception) {
-                onError?.invoke(e)
+        return try {
+            val jsonStr = buildJsonString(op, d)
+            val enqueued = session.send(jsonStr)
+            if (!enqueued) {
+                debug("send returned false for op=$op; closing stale session")
+                closed = true
+                wsSession = null
             }
+            enqueued
+        } catch (e: Exception) {
+            closed = true
+            wsSession = null
+            onError?.invoke(e)
+            false
         }
-        return true
     }
 
     private fun buildJsonString(
@@ -302,26 +321,28 @@ class GatewayClient {
 
     private fun sendIdentify() {
         val capabilities = GatewayCapabilitiesFlags.FLAGS
-        val intents = IntentsFlags.FLAGS
-
         val capsBitfield = capabilities.values.reduce { a, b -> a or b }
-        val intentsBitfield = intents.values.reduce { a, b -> a or b }
 
         val d = JSONObject()
         d.put("capabilities", capsBitfield)
-        d.put("intents", intentsBitfield)
         d.put("token", token)
         val properties = JSONObject()
         properties.put("os", "Android")
-        properties.put("browser", "Gaan")
-        properties.put("device", "Android")
-        properties.put("browser_user_agent", "Gaan")
-        properties.put("browser_version", "1.0")
-        properties.put("client_version", "1.0")
-        properties.put("client_build_number", 1)
-        properties.put("native_build_number", 1)
-        properties.put("release_channel", "unknown")
+        properties.put("browser", "Discord Android")
+        properties.put("device", android.os.Build.MODEL ?: "Android")
+        properties.put("os_version", android.os.Build.VERSION.RELEASE ?: "14")
+        properties.put("client_version", "245.0")
+        properties.put("client_build_number", 245013)
+        properties.put("release_channel", "googleRelease")
         d.put("properties", properties)
+        val initialPresence =
+            JSONObject().apply {
+                put("status", "online")
+                put("since", 0)
+                put("activities", JSONArray())
+                put("afk", false)
+            }
+        d.put("presence", initialPresence)
         debug("sending IDENTIFY")
         send(GatewayOp.IDENTIFY, d)
     }

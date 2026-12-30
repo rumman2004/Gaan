@@ -82,8 +82,8 @@ android {
         applicationId = "com.gaan.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 541
-        versionName = "5.9.01"
+        versionCode = 542
+        versionName = "5.9.2"
 
         buildConfigField("String", "GIT_HASH", "\"${getGitHash()}\"")
 

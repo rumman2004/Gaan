@@ -51,6 +51,7 @@ object DiscordPresenceManager {
     private var lastPositionProvider: (() -> Long)? = null
     private var lastIsPausedProvider: (() -> Boolean)? = null
     private var consecutiveFailures = 0
+    private var lastFailureAtMs = 0L
     private var lastFailedRefreshDueToParams = 0L
 
     private val lastRpcStartTimeState = MutableStateFlow<Long?>(null)
@@ -156,11 +157,13 @@ object DiscordPresenceManager {
                         )
                     if (result.isSuccess) {
                         consecutiveFailures = 0
+                        lastFailureAtMs = 0L
                         updateLastTimestamps(song = song, positionMs = positionMs, isPaused = isPaused)
                         Timber.tag(LOG_TAG).d("updated presence song=%s paused=%s", song.song.title, isPaused)
                         true
                     } else {
                         consecutiveFailures++
+                        lastFailureAtMs = System.currentTimeMillis()
                         Timber.tag(LOG_TAG).w(
                             "updatePresence returned failure consecutive=%d",
                             consecutiveFailures,
@@ -171,6 +174,7 @@ object DiscordPresenceManager {
                     throw error
                 } catch (error: Exception) {
                     consecutiveFailures++
+                    lastFailureAtMs = System.currentTimeMillis()
                     Timber.tag(LOG_TAG).e(error, "updatePresence failed consecutive=%d", consecutiveFailures)
                     false
                 }
@@ -209,15 +213,20 @@ object DiscordPresenceManager {
     }
 
     fun restart(): Boolean {
+        val now = System.currentTimeMillis()
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-            Timber.tag(LOG_TAG).w("presence refresh skipped after repeated failures")
-            return false
+            if (now - lastFailureAtMs < FAILED_REFRESH_LOCKOUT_MS) {
+                Timber.tag(LOG_TAG).w("presence refresh skipped during cooldown after repeated failures")
+                return false
+            }
+            consecutiveFailures = 0
         }
         return requestProviderUpdate()
     }
 
     fun resetFailureCount() {
         consecutiveFailures = 0
+        lastFailureAtMs = 0L
     }
 
     suspend fun updateNow(

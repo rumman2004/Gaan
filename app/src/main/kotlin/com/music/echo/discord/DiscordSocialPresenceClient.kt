@@ -18,7 +18,7 @@ object DiscordSocialPresenceClient {
     private var activeToken: String? = null
 
     val isStarted: Boolean
-        get() = activeToken != null
+        get() = activeToken != null && gateway?.isConnected == true
 
     suspend fun updatePresence(
         accessToken: String,
@@ -35,7 +35,16 @@ object DiscordSocialPresenceClient {
                 if (connectResult.isFailure) return@withLock connectResult
 
                 val presenceJson = buildPresencePayload(token, activity)
-                val sent = gateway?.sendPresenceUpdate(presenceJson) ?: false
+                var sent = gateway?.sendPresenceUpdate(presenceJson) ?: false
+                if (!sent) {
+                    Timber.tag(TAG).w("Gateway send failed; forcing reconnect and retrying once")
+                    gateway?.disconnect()
+                    gateway = null
+                    activeToken = null
+                    val retryConnect = ensureConnected(token)
+                    if (retryConnect.isFailure) return@withLock retryConnect
+                    sent = gateway?.sendPresenceUpdate(presenceJson) ?: false
+                }
                 if (!sent) {
                     return@withLock Result.failure(Exception("Failed to send presence update"))
                 }
@@ -77,8 +86,8 @@ object DiscordSocialPresenceClient {
             }
         }
 
-    private fun ensureConnected(token: String): Result<Unit> {
-        if (activeToken == token && gateway != null) return Result.success(Unit)
+    private suspend fun ensureConnected(token: String): Result<Unit> {
+        if (activeToken == token && gateway?.isConnected == true) return Result.success(Unit)
 
         gateway?.disconnect()
         gateway = null
@@ -89,12 +98,13 @@ object DiscordSocialPresenceClient {
         val newGateway = GatewayClient()
 
         return runCatching {
-            runBlocking {
-                newGateway.connect(token)
-            }
+            newGateway.connect(token)
             scope = newScope
             gateway = newGateway
             activeToken = token
+        }.onFailure {
+            newGateway.disconnect()
+            newScope.cancel()
         }
     }
 
@@ -117,7 +127,8 @@ object DiscordSocialPresenceClient {
         activity.details?.let { activityJson.put("details", it) }
         activity.state?.let { activityJson.put("state", it) }
 
-        activityJson.put("application_id", activity.applicationId)
+        activityJson.put("application_id", activity.applicationId.toString())
+        activityJson.put("status_display_type", activity.statusDisplayType.nativeValue)
 
         val timestamps = JSONObject()
         activity.timestamps.startMs?.let {

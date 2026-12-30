@@ -292,7 +292,7 @@ fun DiscordSettings(
     val (button2CustomUrl) =
         rememberPreference(
             key = DiscordActivityButton2CustomUrlKey,
-            defaultValue = "https://github.com/EchoMusicApp/Echo-Music",
+            defaultValue = "https://gaan.website",
         )
 
     val (activityType, onActivityTypeChange) =
@@ -694,8 +694,23 @@ fun DiscordSettings(
                             discordToken = token
                             authorizationMessage = context.getString(R.string.discord_authorization_success)
                             authorizationUiModeName = DiscordAuthorizationUiMode.Success.name
-                            // Account details are fetched in LaunchedEffect(discordToken) automatically
-                        }
+                            DiscordPresenceManager.resetFailureCount()
+                            if (discordRPC) {
+                                coroutineScope.launch {
+                                    DiscordPresenceManager.updatePresence(
+                                        context = context,
+                                        token = token,
+                                        song = song,
+                                        positionMs = playerConnection.player.currentPosition,
+                                        isPaused = !playerConnection.player.isPlaying,
+                                    )
+                                }
+                            }
+                        },
+                        onClose = {
+                            authorizationUiModeName = DiscordAuthorizationUiMode.Idle.name
+                            authorizationMessage = null
+                        },
                     )
                 }
             }
@@ -1190,7 +1205,7 @@ fun RichPresence(
     button2Label: String = "Go to Gaan",
     button2Enabled: Boolean = true,
     button2UrlSource: String = "custom",
-    button2CustomUrl: String = "https://github.com/EchoMusicApp/Echo-Music",
+    button2CustomUrl: String = "https://gaan.website",
     isPlaying: Boolean = false,
 ) {
     val context = LocalContext.current
@@ -1289,7 +1304,7 @@ fun RichPresence(
                                 when (largeImageType.lowercase()) {
                                     "thumbnail" -> song?.song?.thumbnailUrl
                                     "artist" -> song?.artists?.firstOrNull()?.thumbnailUrl
-                                    "appicon" -> "https://avatars.githubusercontent.com/u/258176326?s=200&v=4"
+                                    "appicon" -> "https://raw.githubusercontent.com/rumman2004/Gaan/main/assets/Gaan.png"
                                     "custom" -> largeImageCustomUrl.ifBlank { song?.song?.thumbnailUrl }
                                     else -> song?.song?.thumbnailUrl
                                 }
@@ -1319,7 +1334,7 @@ fun RichPresence(
                                 when (smallImageType.lowercase()) {
                                     "thumbnail" -> songThumb
                                     "artist" -> artistThumb
-                                    "appicon" -> "https://avatars.githubusercontent.com/u/258176326?s=200&v=4"
+                                    "appicon" -> "https://raw.githubusercontent.com/rumman2004/Gaan/main/assets/Gaan.png"
                                     "custom" -> smallImageCustomUrl.takeIf { it.isNotBlank() } ?: songThumb
                                     "dontshow", "none" -> null
                                     else -> artistThumb

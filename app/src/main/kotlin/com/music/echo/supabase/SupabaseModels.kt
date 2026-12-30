@@ -95,6 +95,14 @@ data class ReplayNameRecord(
 )
 
 @Serializable
+data class CloudArtistMetaRecord(
+    val id: String,
+    val name: String? = null,
+    val thumb: String? = null,
+    val resolvedAt: Long = 0L,
+)
+
+@Serializable
 data class ReplayBucket(
     val month: String,
     val tracks: List<ReplayTrackRecord> = emptyList(),
@@ -140,6 +148,7 @@ data class LocalSyncSnapshot(
     val syncedReplayTrackMs: Map<String, Long> = emptyMap(),
     val syncedReplayArtistMs: Map<String, Long> = emptyMap(),
     val syncedReplayAlbumMs: Map<String, Long> = emptyMap(),
+    val cloudImportedEventKeys: Set<String> = emptySet(),
 )
 
 @Serializable

@@ -599,7 +599,13 @@ private fun ReplayHeroVinylCard(
     val facts = buildList {
         add("${String.format("%,d", summary.plays)} ${if (summary.plays == 1L) "play" else "plays"}")
         add("${summary.activeDays} ${if (summary.activeDays == 1) "day" else "days"}")
-        if (summary.longestStreak > 1) add("${summary.longestStreak}-day streak")
+        when {
+            summary.currentStreak > 0 -> {
+                val bestNote = if (summary.longestStreak > summary.currentStreak) " (best ${summary.longestStreak})" else ""
+                add("🔥 ${summary.currentStreak}-day streak$bestNote")
+            }
+            summary.longestStreak > 1 -> add("${summary.longestStreak}-day best streak")
+        }
     }.joinToString(" · ")
 
     Box(
