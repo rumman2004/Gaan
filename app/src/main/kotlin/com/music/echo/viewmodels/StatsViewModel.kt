@@ -66,6 +66,9 @@ class StatsViewModel @Inject constructor(
     private val _period = MutableStateFlow(ReplayPeriod.MONTH)
     val period: StateFlow<ReplayPeriod> = _period.asStateFlow()
 
+    private val _archiveMonthOffset = MutableStateFlow(1)
+    val archiveMonthOffset: StateFlow<Int> = _archiveMonthOffset.asStateFlow()
+
     private val _calMonthOffset = MutableStateFlow(0)
     val calMonthOffset: StateFlow<Int> = _calMonthOffset.asStateFlow()
 
@@ -131,21 +134,50 @@ class StatsViewModel @Inject constructor(
     val syncStatus = supabaseSyncRepository.syncStatus
 
     init {
-        if (supabaseAuthManager.session.value.isSignedInAccount) {
-            viewModelScope.launch(Dispatchers.IO) {
-                supabaseSyncRepository.syncNow(isNewAccount = false, force = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            var lastUserId: String? = null
+            supabaseAuthManager.session.collect { session ->
+                if (session.isSignedInAccount && session.userId != null && session.userId != lastUserId) {
+                    lastUserId = session.userId
+                    supabaseSyncRepository.syncNow(isNewAccount = false, force = false)
+                } else if (!session.isSignedInAccount) {
+                    lastUserId = null
+                }
             }
         }
     }
 
     fun selectPeriod(next: ReplayPeriod) {
         _period.value = next
-        _calMonthOffset.value = if (next == ReplayPeriod.LAST_MONTH) 1 else 0
+        if (next == ReplayPeriod.LAST_MONTH) {
+            _archiveMonthOffset.value = 1
+            _calMonthOffset.value = 1
+        } else {
+            _calMonthOffset.value = 0
+        }
+        _selectedDayTip.value = null
+    }
+
+    fun stepArchiveMonth(delta: Int) {
+        val maxBack = (oldestMonthOffset.value).coerceAtLeast(1)
+        val next = (_archiveMonthOffset.value + delta).coerceIn(1, maxBack)
+        _archiveMonthOffset.value = next
+        _calMonthOffset.value = next
+        _selectedDayTip.value = null
+    }
+
+    fun openArchiveMonth(monthOffset: Int) {
+        val maxBack = (oldestMonthOffset.value).coerceAtLeast(monthOffset.coerceIn(1, 35))
+        val target = monthOffset.coerceIn(1, maxBack.coerceAtLeast(1))
+        _period.value = ReplayPeriod.LAST_MONTH
+        _archiveMonthOffset.value = target
+        _calMonthOffset.value = target
         _selectedDayTip.value = null
     }
 
     fun stepCalendarMonth(delta: Int) {
-        _calMonthOffset.value = (_calMonthOffset.value + delta).coerceIn(0, 35)
+        val maxBack = maxOf(oldestMonthOffset.value, 1).coerceIn(1, 35)
+        _calMonthOffset.value = (_calMonthOffset.value + delta).coerceIn(0, maxBack)
         _selectedDayTip.value = null
     }
 
@@ -213,15 +245,49 @@ class StatsViewModel @Inject constructor(
 
     val allTimeStats: StateFlow<ReplaySummaryUi> = allTimeReplayFlow
 
+    val oldestMonthOffset: StateFlow<Int> = allTimeReplayFlow
+        .map { summary ->
+            val currentYm = YearMonth.now()
+            val earliestFromMonths = summary.months
+                .mapNotNull { runCatching { YearMonth.parse(it) }.getOrNull() }
+                .minOrNull()
+            val earliestFromDays = summary.days.entries
+                .filter { it.value > 0L }
+                .mapNotNull { runCatching { YearMonth.from(LocalDate.parse(it.key)) }.getOrNull() }
+                .minOrNull()
+            val earliest = listOfNotNull(earliestFromMonths, earliestFromDays).minOrNull()
+            if (earliest == null || !earliest.isBefore(currentYm)) {
+                1
+            } else {
+                val monthsBetween = ((currentYm.year - earliest.year) * 12 + (currentYm.monthValue - earliest.monthValue))
+                monthsBetween.coerceIn(1, 35)
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Lazily, 1)
+
     val replaySummary: StateFlow<ReplaySummaryUi> = combine(
         _period,
+        _archiveMonthOffset,
         cloudReplayAndCheckpoints,
         database.events(),
         hideVideoFlow,
         _resolvedArtists,
-    ) { selectedPeriod, cloudState, events, hideVideos, artistMeta ->
+        allTimeDays,
+    ) { args ->
+        val selectedPeriod = args[0] as ReplayPeriod
+        val archiveOffset = args[1] as Int
+        val cloudState = args[2] as CloudReplayState
+        @Suppress("UNCHECKED_CAST")
+        val events = args[3] as List<EventWithSong>
+        val hideVideos = args[4] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val artistMeta = args[5] as Map<String, ResolvedArtistMeta>
+        @Suppress("UNCHECKED_CAST")
+        val allDays = args[6] as Map<String, Long>
+
         val summary = buildReplaySummary(
             period = selectedPeriod,
+            archiveMonthOffset = archiveOffset,
             buckets = cloudState.buckets,
             syncedDays = cloudState.syncedDays,
             syncedHours = cloudState.syncedHours,
@@ -233,18 +299,15 @@ class StatsViewModel @Inject constructor(
         )
         if (selectedPeriod == ReplayPeriod.ALL) {
             summary
+        } else if (allDays.isNotEmpty()) {
+            val liveStreak = ReplayFormat.streakNow(allDays)
+            summary.copy(
+                currentStreak = liveStreak.current,
+                streakActiveToday = liveStreak.activeToday,
+                longestStreak = maxOf(summary.longestStreak, liveStreak.best),
+            )
         } else {
-            val allDays = allTimeReplayFlow.value.days
-            if (allDays.isNotEmpty()) {
-                val liveStreak = ReplayFormat.streakNow(allDays)
-                summary.copy(
-                    currentStreak = liveStreak.current,
-                    streakActiveToday = liveStreak.activeToday,
-                    longestStreak = maxOf(summary.longestStreak, liveStreak.best),
-                )
-            } else {
-                summary
-            }
+            summary
         }
     }.stateIn(viewModelScope, SharingStarted.Lazily, ReplaySummaryUi(period = ReplayPeriod.MONTH))
 
@@ -408,6 +471,7 @@ class StatsViewModel @Inject constructor(
 
     private fun buildReplaySummary(
         period: ReplayPeriod,
+        archiveMonthOffset: Int = 1,
         buckets: List<ReplayBucket>,
         syncedDays: Map<String, Long>,
         syncedHours: Map<String, Long>,
@@ -425,7 +489,7 @@ class StatsViewModel @Inject constructor(
             ReplayPeriod.WEEK -> today.minusDays(6) to today
             ReplayPeriod.MONTH -> today.withDayOfMonth(1) to today
             ReplayPeriod.LAST_MONTH -> {
-                val prev = today.minusMonths(1)
+                val prev = today.minusMonths(archiveMonthOffset.coerceAtLeast(1).toLong())
                 prev.withDayOfMonth(1) to prev.withDayOfMonth(prev.lengthOfMonth())
             }
             ReplayPeriod.YEAR -> today.withDayOfYear(1) to today
@@ -442,7 +506,7 @@ class StatsViewModel @Inject constructor(
                 buckets.filter { it.month == m }
             }
             ReplayPeriod.LAST_MONTH -> {
-                val m = today.minusMonths(1).format(ymFmt)
+                val m = today.minusMonths(archiveMonthOffset.coerceAtLeast(1).toLong()).format(ymFmt)
                 buckets.filter { it.month == m }
             }
             ReplayPeriod.YEAR -> {
@@ -466,7 +530,11 @@ class StatsViewModel @Inject constructor(
             val eventKey = "${ev.song.id}@$epochMs"
             if (eventKey in importedEventKeys) return@filter false
             val batchCluster = (tsCounts[ev.event.timestamp.withNano(0)] ?: 0) >= 3
-            !batchCluster && ev.event.playTime in 1L..900_000L
+            val maxEventMs = maxOf(
+                900_000L,
+                ev.song.song.duration.toLong().coerceAtLeast(0L) * 1000L + 60_000L,
+            ).coerceAtMost(7_200_000L)
+            !batchCluster && ev.event.playTime in 1L..maxEventMs
         }
 
         val localSongsById = HashMap<String, Song>()
@@ -768,6 +836,20 @@ class StatsViewModel @Inject constructor(
             }
             if (albumMap.isEmpty()) {
                 albumMap.putAll(localEventAlbums)
+            } else {
+                for ((alk, lAl) in localEventAlbums) {
+                    val cAl = albumMap[alk]
+                    if (cAl == null) {
+                        albumMap[alk] = lAl
+                    } else {
+                        albumMap[alk] = cAl.copy(
+                            ms = maxOf(cAl.ms, lAl.ms),
+                            plays = maxOf(cAl.plays, lAl.plays),
+                            albumId = cAl.albumId ?: lAl.albumId,
+                            thumb = cAl.thumb ?: lAl.thumb,
+                        )
+                    }
+                }
             }
             // Combine cloud days (Desktop + iOS + synced Android) with any unpushed local Android listening today
             for ((dStr, localMs) in localDays) {
@@ -781,7 +863,7 @@ class StatsViewModel @Inject constructor(
             }
             val periodMonthPrefix = when (period) {
                 ReplayPeriod.MONTH -> today.format(ymFmt)
-                ReplayPeriod.LAST_MONTH -> today.minusMonths(1).format(ymFmt)
+                ReplayPeriod.LAST_MONTH -> today.minusMonths(archiveMonthOffset.coerceAtLeast(1).toLong()).format(ymFmt)
                 else -> null
             }
             if (hours.sum() == 0L) {
@@ -791,6 +873,22 @@ class StatsViewModel @Inject constructor(
                     val syncedH = syncedHours["$periodMonthPrefix:$h"] ?: 0L
                     val unpushedH = (localHours[h] - syncedH).coerceAtLeast(0L)
                     hours[h] += unpushedH
+                }
+            } else {
+                val unpushedByHour = LongArray(24)
+                val localByMonthHour = HashMap<String, Long>()
+                for (ev in liveLocalEvents) {
+                    val key = "${ev.event.timestamp.format(ymFmt)}:${ev.event.timestamp.hour.coerceIn(0, 23)}"
+                    val playMs = ev.event.playTime.coerceAtLeast(30_000L)
+                    localByMonthHour[key] = (localByMonthHour[key] ?: 0L) + playMs
+                }
+                for ((key, localMs) in localByMonthHour) {
+                    val h = key.substringAfter(':').toIntOrNull()?.coerceIn(0, 23) ?: continue
+                    val syncedH = syncedHours[key] ?: 0L
+                    unpushedByHour[h] += (localMs - syncedH).coerceAtLeast(0L)
+                }
+                for (h in 0 until 24) {
+                    hours[h] += unpushedByHour[h]
                 }
             }
         }
@@ -854,7 +952,7 @@ class StatsViewModel @Inject constructor(
 
         return ReplaySummaryUi(
             period = period,
-            periodSubtitle = ReplayFormat.periodSubtitle(period, monthsSeen.toList(), today),
+            periodSubtitle = ReplayFormat.periodSubtitle(period, monthsSeen.toList(), today, archiveMonthOffset),
             totalMs = effectiveTotalMs,
             plays = effectivePlays,
             songs = sortedSongs,

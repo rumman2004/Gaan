@@ -159,6 +159,8 @@ fun StatsScreen(
     val mediaMetadata by playerConnection.mediaMetadata.collectAsState()
 
     val period by viewModel.period.collectAsState()
+    val archiveMonthOffset by viewModel.archiveMonthOffset.collectAsState()
+    val oldestMonthOffset by viewModel.oldestMonthOffset.collectAsState()
     val summary by viewModel.replaySummary.collectAsState()
     val allTimeDays by viewModel.allTimeDays.collectAsState()
     val allTimeStats by viewModel.allTimeStats.collectAsState()
@@ -227,18 +229,50 @@ fun StatsScreen(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 item(key = "period_pills") {
-                    ReplayPeriodPills(
-                        selected = period,
-                        onSelect = {
-                            showAllSongs = false
-                            viewModel.selectPeriod(it)
-                        },
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ReplayPeriodPills(
+                            selected = period,
+                            archiveMonthOffset = archiveMonthOffset,
+                            onSelect = {
+                                showAllSongs = false
+                                viewModel.selectPeriod(it)
+                            },
+                        )
+                        if (period == ReplayPeriod.LAST_MONTH) {
+                            ArchiveMonthNavigatorRow(
+                                archiveMonthOffset = archiveMonthOffset,
+                                oldestMonthOffset = oldestMonthOffset,
+                                onStep = { delta ->
+                                    showAllSongs = false
+                                    viewModel.stepArchiveMonth(delta)
+                                },
+                            )
+                        }
+                    }
                 }
 
                 if (!summary.hasData) {
                     item(key = "empty_state") {
                         ReplayEmptyStateCard(period = period)
+                    }
+                    if (allTimeDays.values.any { it > 0L }) {
+                        item(key = "activity_calendar_card") {
+                            ReplayActivityCalendarCard(
+                                summary = summary,
+                                allTimeDays = allTimeDays,
+                                calMonthOffset = calMonthOffset,
+                                oldestMonthOffset = oldestMonthOffset,
+                                archiveMonthOffset = archiveMonthOffset,
+                                selectedDayTip = selectedDayTip,
+                                accentColor = accentColor,
+                                onStepMonth = viewModel::stepCalendarMonth,
+                                onSelectDayTip = viewModel::setSelectedDayTip,
+                                onOpenMonthReplay = { offset ->
+                                    showAllSongs = false
+                                    viewModel.openArchiveMonth(offset)
+                                },
+                            )
+                        }
                     }
                 } else {
                     item(key = "hero_card") {
@@ -414,10 +448,16 @@ fun StatsScreen(
                             summary = summary,
                             allTimeDays = allTimeDays,
                             calMonthOffset = calMonthOffset,
+                            oldestMonthOffset = oldestMonthOffset,
+                            archiveMonthOffset = archiveMonthOffset,
                             selectedDayTip = selectedDayTip,
                             accentColor = accentColor,
                             onStepMonth = viewModel::stepCalendarMonth,
                             onSelectDayTip = viewModel::setSelectedDayTip,
+                            onOpenMonthReplay = { offset ->
+                                showAllSongs = false
+                                viewModel.openArchiveMonth(offset)
+                            },
                         )
                     }
                 }
@@ -501,8 +541,10 @@ fun StatsScreen(
 @Composable
 private fun ReplayPeriodPills(
     selected: ReplayPeriod,
+    archiveMonthOffset: Int = 1,
     onSelect: (ReplayPeriod) -> Unit,
 ) {
+    val shortMonthYearFmt = DateTimeFormatter.ofPattern("MMM yyyy", Locale.getDefault())
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -511,6 +553,11 @@ private fun ReplayPeriodPills(
     ) {
         ReplayPeriod.entries.forEach { period ->
             val isSelected = period == selected
+            val pillLabel = if (period == ReplayPeriod.LAST_MONTH && isSelected && archiveMonthOffset > 1) {
+                YearMonth.now().minusMonths(archiveMonthOffset.toLong()).format(shortMonthYearFmt)
+            } else {
+                period.label
+            }
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = if (isSelected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -520,10 +567,47 @@ private fun ReplayPeriodPills(
                     .clickable { onSelect(period) },
             ) {
                 Text(
-                    text = period.label,
+                    text = pillLabel,
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArchiveMonthNavigatorRow(
+    archiveMonthOffset: Int,
+    oldestMonthOffset: Int,
+    onStep: (Int) -> Unit,
+) {
+    val ym = YearMonth.now().minusMonths(archiveMonthOffset.toLong())
+    val fmt = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
+    val canBack = archiveMonthOffset < oldestMonthOffset.coerceAtLeast(1)
+    val canForward = archiveMonthOffset > 1
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.40f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            IconButton(enabled = canBack, onClick = { onStep(1) }) {
+                Icon(Icons.Rounded.ChevronLeft, contentDescription = "Older month")
+            }
+            Text(
+                text = ym.format(fmt),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            )
+            IconButton(enabled = canForward, onClick = { onStep(-1) }) {
+                Icon(Icons.Rounded.ChevronRight, contentDescription = "Newer month")
             }
         }
     }
@@ -1216,10 +1300,13 @@ private fun ReplayActivityCalendarCard(
     summary: ReplaySummaryUi,
     allTimeDays: Map<String, Long>,
     calMonthOffset: Int,
+    oldestMonthOffset: Int,
+    archiveMonthOffset: Int,
     selectedDayTip: String?,
     accentColor: Color,
     onStepMonth: (Int) -> Unit,
     onSelectDayTip: (String?) -> Unit,
+    onOpenMonthReplay: (Int) -> Unit,
 ) {
     val today = LocalDate.now()
     val wide = summary.period == ReplayPeriod.YEAR || summary.period == ReplayPeriod.ALL
@@ -1235,10 +1322,16 @@ private fun ReplayActivityCalendarCard(
     }
     val allCells = weeks.flatten()
     val calMax = allCells.filter { it.inRange && !it.ahead }.maxOfOrNull { it.ms }?.coerceAtLeast(1L) ?: 1L
-    val bestDay = ReplayFormat.biggestDay(allCells)
+    val bestDay = if (summary.period == ReplayPeriod.ALL) summary.biggestDay ?: ReplayFormat.biggestDay(allCells) else ReplayFormat.biggestDay(allCells)
     val dayTipFmt = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
     val monthHeaderFmt = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
+    val shortMonthYearFmt = DateTimeFormatter.ofPattern("MMM yyyy", Locale.getDefault())
     val shortMonthFmt = DateTimeFormatter.ofPattern("MMM", Locale.getDefault())
+    val calMonthHasListening = allCells.any { it.inRange && !it.ahead && it.ms > 0L }
+    val showOpenMonthBtn = !wide &&
+        calMonthOffset > 0 &&
+        calMonthHasListening &&
+        (summary.period != ReplayPeriod.LAST_MONTH || calMonthOffset != archiveMonthOffset)
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -1279,13 +1372,35 @@ private fun ReplayActivityCalendarCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    IconButton(onClick = { onStepMonth(1) }) {
+                    IconButton(
+                        enabled = calMonthOffset < oldestMonthOffset.coerceAtLeast(1),
+                        onClick = { onStepMonth(1) },
+                    ) {
                         Icon(Icons.Rounded.ChevronLeft, contentDescription = "Previous month")
                     }
-                    Text(
-                        text = calMonth.format(monthHeaderFmt),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = calMonth.format(monthHeaderFmt),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        )
+                        if (showOpenMonthBtn) {
+                            Spacer(Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = accentColor.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onOpenMonthReplay(calMonthOffset) },
+                            ) {
+                                Text(
+                                    text = "View ${calMonth.format(shortMonthYearFmt)} stats",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = accentColor,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         enabled = calMonthOffset > 0,
                         onClick = { onStepMonth(-1) },

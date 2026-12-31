@@ -52,10 +52,6 @@ constructor(
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
-    private val today = LocalDate.now()
-    private val thisMonday = today.with(DayOfWeek.MONDAY)
-    private val lastMonday = thisMonday.minusDays(7)
-
     val historyPage = MutableStateFlow<HistoryPage?>(null)
 
     val events =
@@ -66,6 +62,9 @@ constructor(
                 database
                     .events()
                     .map { events ->
+                        val today = LocalDate.now()
+                        val thisMonday = today.with(DayOfWeek.MONDAY)
+                        val lastMonday = thisMonday.minusDays(7)
                         events
                             .filter { !hideVideoSongs || !it.song.song.isVideo }
                             .groupBy {
@@ -99,6 +98,7 @@ constructor(
     }
 
     fun refreshAllHistory() {
+        if (_isRefreshing.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _isRefreshing.value = true
             try {

@@ -113,6 +113,18 @@ data class ReplayBucket(
 )
 
 @Serializable
+data class CachedReplayStore(
+    val userId: String,
+    val buckets: List<ReplayBucket> = emptyList(),
+)
+
+@Serializable
+data class CachedArtistMetaStore(
+    val userId: String,
+    val byName: Map<String, CloudArtistMetaRecord> = emptyMap(),
+)
+
+@Serializable
 data class SyncedPlaylistRecord(
     val id: String,
     val name: String,

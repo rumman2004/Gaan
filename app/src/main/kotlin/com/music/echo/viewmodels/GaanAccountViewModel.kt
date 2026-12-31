@@ -200,6 +200,7 @@ class GaanAccountViewModel @Inject constructor(
         viewModelScope.launch {
             _busy.value = true
             authManager.signOut()
+            syncRepository.clearSessionCache()
             _message.value = "Signed out of GAAN Cloud"
             _busy.value = false
         }

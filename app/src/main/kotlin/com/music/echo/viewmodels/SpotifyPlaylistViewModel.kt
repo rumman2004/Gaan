@@ -176,7 +176,6 @@ class SpotifyPlaylistViewModel @Inject constructor(
         val matched = _tracks.value.mapNotNull { (it.matchState as? SpotifyTrackMatchState.Matched)?.metadata }
         if (matched.isNotEmpty()) {
             val items = if (shuffle) matched.shuffled() else matched
-            recordHistoryEvent(items.first())
             playerConnection.playQueue(
                 ListQueue(
                     title = _playlist.value?.title ?: "Spotify",
@@ -205,7 +204,6 @@ class SpotifyPlaylistViewModel @Inject constructor(
 
         val alreadyMatched = (clicked.matchState as? SpotifyTrackMatchState.Matched)?.metadata
         if (alreadyMatched != null) {
-            recordHistoryEvent(alreadyMatched)
             val queueItems = matchedSoFar.map { it.second }
             val startAt = matchedSoFar.indexOfFirst { it.first == index }.coerceAtLeast(0)
             playerConnection.playQueue(
@@ -237,7 +235,6 @@ class SpotifyPlaylistViewModel @Inject constructor(
             _resolvingIndex.value = null
             updateTrackMatch(index, resolved)
             if (resolved != null) {
-                recordHistoryEvent(resolved)
                 val refreshed = _tracks.value.mapNotNull { item ->
                     val m = (item.matchState as? SpotifyTrackMatchState.Matched)?.metadata ?: return@mapNotNull null
                     item.index to m
@@ -251,26 +248,6 @@ class SpotifyPlaylistViewModel @Inject constructor(
                         startIndex = startAt.coerceAtMost((queueItems.size - 1).coerceAtLeast(0)),
                     )
                 )
-            }
-        }
-    }
-
-    private fun recordHistoryEvent(metadata: MediaMetadata) {
-        if (context.dataStore.get(PauseListenHistoryKey, false)) return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                database.withTransaction {
-                    if (getSongById(metadata.id) == null) {
-                        insert(metadata)
-                    }
-                    insert(
-                        Event(
-                            songId = metadata.id,
-                            timestamp = LocalDateTime.now(),
-                            playTime = (metadata.duration.coerceAtLeast(1) * 1000L),
-                        )
-                    )
-                }
             }
         }
     }

@@ -152,10 +152,6 @@ fun HistoryScreen(
         "SAPISID" in parseCookieString(innerTubeCookie)
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.refreshAllHistory()
-    }
-
     fun dateAgoToString(dateAgo: DateAgo): String {
         return when (dateAgo) {
             DateAgo.Today -> context.getString(R.string.today)
@@ -294,7 +290,7 @@ fun HistoryScreen(
                 }
             }
 
-            if ((historySource == HistorySource.REMOTE || historySource == HistorySource.ALL) && isLoggedIn) {
+            if (historySource == HistorySource.REMOTE && isLoggedIn) {
                 filteredRemoteContent?.forEachIndexed { secIdx, section ->
                     stickyHeader(key = "ytm_header_${secIdx}_${section.title}") {
                         PixelHistorySectionHeader(

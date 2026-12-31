@@ -475,6 +475,11 @@ class MusicService :
 
     private var lastPlaybackSpeed = 1.0f
     private var discordUpdateJob: kotlinx.coroutines.Job? = null
+    private var liveHistoryJob: kotlinx.coroutines.Job? = null
+    private var liveHistorySessionMediaId: String? = null
+    private var liveHistoryRecordedForPlay = false
+    private var lastRecordedHistoryMediaId: String? = null
+    private var lastRecordedHistoryAtMs: Long = 0L
 
     private var scrobbleManager: ScrobbleManager? = null
 
@@ -1506,8 +1511,6 @@ class MusicService :
             ?: if (isOfflinePlayback) -1 else (playbackData?.videoDetails ?: YTPlayerUtils.playerResponseForMetadata(mediaId)
                 .getOrNull()?.videoDetails)?.lengthSeconds?.toInt()
             ?: -1
-        val pauseHistory = dataStore.get(PauseListenHistoryKey, false)
-        val recentEvent = if (!pauseHistory) database.events().first().firstOrNull() else null
         database.query {
             if (song == null) insert(mediaMetadata.copy(duration = duration))
             else {
@@ -1521,23 +1524,6 @@ class MusicService :
                 }
                 if (updatedSong != song.song) {
                     update(updatedSong)
-                }
-            }
-            if (!pauseHistory) {
-                val isDuplicateRecent = recentEvent != null &&
-                    recentEvent.event.songId == mediaId &&
-                    java.time.Duration.between(recentEvent.event.timestamp, LocalDateTime.now()).seconds < 60
-                if (!isDuplicateRecent) {
-                    try {
-                        insert(
-                            Event(
-                                songId = mediaId,
-                                timestamp = LocalDateTime.now(),
-                                playTime = (duration.takeIf { it > 0 } ?: 30) * 1000L,
-                            )
-                        )
-                    } catch (_: SQLException) {
-                    }
                 }
             }
         }
@@ -2166,6 +2152,12 @@ class MusicService :
         setupLoudnessEnhancer()
 
         discordUpdateJob?.cancel()
+        liveHistoryJob?.cancel()
+        liveHistoryRecordedForPlay = false
+        liveHistorySessionMediaId = mediaItem?.mediaId
+        if (player.isPlaying && mediaItem != null) {
+            scheduleLiveHistoryRecord(mediaItem)
+        }
 
         scrobbleManager?.onSongStop()
         checkAndSubmitListenBrainzFinished()
@@ -2353,6 +2345,9 @@ class MusicService :
             scrobbleManager?.onPlayerStateChanged(player.isPlaying, player.currentMetadata, duration = player.duration)
             
             if (player.isPlaying) {
+                player.currentMediaItem?.let { currentItem ->
+                    scheduleLiveHistoryRecord(currentItem)
+                }
                 player.currentMediaItem?.mediaId?.let { mediaId ->
                     if (listenBrainzCurrentMediaId != mediaId) {
                         checkAndSubmitListenBrainzFinished()
@@ -2362,6 +2357,8 @@ class MusicService :
                     }
                     checkAndSubmitListenBrainzPlayingNow(mediaId)
                 }
+            } else {
+                liveHistoryJob?.cancel()
             }
         }
 
@@ -3359,6 +3356,53 @@ class MusicService :
                 ).build()
         }
 
+    private fun scheduleLiveHistoryRecord(mediaItem: MediaItem) {
+        val mediaId = mediaItem.mediaId
+        if (liveHistoryRecordedForPlay && liveHistorySessionMediaId == mediaId) return
+        if (dataStore.get(PauseListenHistoryKey, false)) return
+        liveHistorySessionMediaId = mediaId
+        liveHistoryJob?.cancel()
+        val thresholdMs = ((dataStore[HistoryDuration] ?: 10f) * 1000f).toLong().coerceIn(3_000L, 10_000L)
+        liveHistoryJob = scope.launch(Dispatchers.IO) {
+            delay(thresholdMs)
+            val stillPlayingSame = withContext(Dispatchers.Main) {
+                player.isPlaying && player.currentMediaItem?.mediaId == mediaId
+            }
+            if (!stillPlayingSame || dataStore.get(PauseListenHistoryKey, false)) return@launch
+            val meta = mediaItem.metadata
+            val recentEvent = database.events().first().firstOrNull()
+            val isDuplicateRecent = recentEvent != null &&
+                recentEvent.event.songId == mediaId &&
+                java.time.Duration.between(recentEvent.event.timestamp, LocalDateTime.now()).seconds < 60
+            if (isDuplicateRecent) {
+                liveHistoryRecordedForPlay = true
+                lastRecordedHistoryMediaId = mediaId
+                lastRecordedHistoryAtMs = System.currentTimeMillis()
+                return@launch
+            }
+            database.withTransaction {
+                if (getSongById(mediaId) == null && meta != null) {
+                    insert(meta)
+                }
+                if (getSongById(mediaId) != null) {
+                    try {
+                        insert(
+                            Event(
+                                songId = mediaId,
+                                timestamp = LocalDateTime.now(),
+                                playTime = thresholdMs,
+                            ),
+                        )
+                    } catch (_: SQLException) {
+                    }
+                }
+            }
+            liveHistoryRecordedForPlay = true
+            lastRecordedHistoryMediaId = mediaId
+            lastRecordedHistoryAtMs = System.currentTimeMillis()
+        }
+    }
+
     override fun onPlaybackStatsReady(
         eventTime: AnalyticsListener.EventTime,
         playbackStats: PlaybackStats,
@@ -3369,17 +3413,24 @@ class MusicService :
         if (playbackStats.totalPlayTimeMs >= historyDurationMs &&
             !dataStore.get(PauseListenHistoryKey, false)
         ) {
+            val alreadyRecordedRecently =
+                lastRecordedHistoryMediaId == mediaItem.mediaId &&
+                    (System.currentTimeMillis() - lastRecordedHistoryAtMs) < 90_000L
             database.query {
                 incrementTotalPlayTime(mediaItem.mediaId, playbackStats.totalPlayTimeMs)
-                try {
-                    insert(
-                        Event(
-                            songId = mediaItem.mediaId,
-                            timestamp = LocalDateTime.now(),
-                            playTime = playbackStats.totalPlayTimeMs,
-                        ),
-                    )
-                } catch (_: SQLException) {
+                if (!alreadyRecordedRecently) {
+                    try {
+                        insert(
+                            Event(
+                                songId = mediaItem.mediaId,
+                                timestamp = LocalDateTime.now(),
+                                playTime = playbackStats.totalPlayTimeMs,
+                            ),
+                        )
+                        lastRecordedHistoryMediaId = mediaItem.mediaId
+                        lastRecordedHistoryAtMs = System.currentTimeMillis()
+                    } catch (_: SQLException) {
+                    }
                 }
             }
         }
@@ -3509,6 +3560,7 @@ class MusicService :
         
         player.release()
         discordUpdateJob?.cancel()
+        liveHistoryJob?.cancel()
         super.onDestroy()
     }
 

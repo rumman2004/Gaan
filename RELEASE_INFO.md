@@ -9,6 +9,9 @@ Thank you for listening with **Gaan** throughout 2026! Release **5.9.2** brings 
 ### ✨ What's New & Fixed
 - **Discord Rich Presence with Official Gaan Branding:** Share what you're listening to on Discord in real time with official **Gaan** branding, song cover art, live playback timestamps, and clickable links to listen along or visit **https://gaan.website**.
 - **Real-Time Cross-Device Sync:** Liked Songs, custom playlists, listening history, Replay minutes, and daily streaks now update instantaneously across **Gaan (Android)**, **Gaan iOS**, and **Gaan Desktop** using Supabase Realtime—no manual refresh or restart needed.
+- **Full Historical Replay Stats & Year Selector:** Replay now shows all previous months and years accurately using synced cross-device history buckets alongside active month-by-month stats.
+- **Accurate Listening History (No Phantom Songs):** Fixed automatic/unplayed history entries by stopping ExoPlayer pre-buffer and Spotify pre-match event writes, keeping Replay buckets separate from History, isolating YouTube Music account watch history under its dedicated tab, and enforcing two-way History delete/clear sync across devices.
+- **Spotify Hub Card Layout Polish:** Fixed playlist title and `By <username>` author text clipping at the rounded card corners.
 - **Accurate Replay Artist Portraits:** Fixed Replay artist profile image matching and metadata caching so every Top Artist displays the right artist portrait and opens cleanly into their full artist page.
 
 ---

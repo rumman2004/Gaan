@@ -132,12 +132,17 @@ object ReplayFormat {
         return "$hour12 $amPm"
     }
 
-    fun periodSubtitle(period: ReplayPeriod, months: List<String>, today: LocalDate = LocalDate.now()): String {
+    fun periodSubtitle(
+        period: ReplayPeriod,
+        months: List<String>,
+        today: LocalDate = LocalDate.now(),
+        archiveMonthOffset: Int = 1,
+    ): String {
         val monthFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
         return when (period) {
             ReplayPeriod.WEEK -> "The last seven days"
             ReplayPeriod.MONTH -> today.format(monthFormatter)
-            ReplayPeriod.LAST_MONTH -> today.minusMonths(1).format(monthFormatter)
+            ReplayPeriod.LAST_MONTH -> today.minusMonths(archiveMonthOffset.coerceAtLeast(1).toLong()).format(monthFormatter)
             ReplayPeriod.YEAR -> today.year.toString()
             ReplayPeriod.ALL -> {
                 val first = months.sorted().firstOrNull()

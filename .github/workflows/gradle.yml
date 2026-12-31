@@ -1,3 +1,9 @@
+# Android CI & Release Pipeline
+# Divided step-by-step workflow:
+#   1. Verify & Compile Kotlin
+#   2. Parallel APK builds: Build Universal APK + Build Split-ABI APKs
+#   3. Publish GitHub Release (updates existing release / creates release + notifications)
+
 name: Android Build
 
 on:
@@ -10,24 +16,34 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create a GitHub Release with the built APKs'
+        description: 'Create or update a GitHub Release with the built APKs'
         required: false
         type: boolean
         default: false
       release_tag:
-        description: 'Release tag (e.g. v5.2.84). Required if create_release is true.'
+        description: 'Release tag (e.g. v5.9.2). Required if create_release is true.'
         required: false
         type: string
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+permissions:
+  contents: write
 
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  verify:
+    name: Verify & Compile Kotlin
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.meta.outputs.version_name }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      is_nightly: ${{ steps.meta.outputs.is_nightly }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -57,7 +73,6 @@ jobs:
 
       - name: Create Debug Keystore
         run: |
-          # Generate debug keystore at all possible default paths AGP may resolve to
           for DIR in "$HOME/.android" "$HOME/.config/.android"; do
             mkdir -p "$DIR"
             if [ ! -f "$DIR/debug.keystore" ]; then
@@ -78,8 +93,93 @@ jobs:
         env:
           HAS_GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES_JSON != '' }}
           GOOGLE_SERVICES_CONTENT: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: printf "%s" "$GOOGLE_SERVICES_CONTENT" > app/google-services.json
+
+      - name: Resolve release metadata
+        id: meta
         run: |
-          printf "%s" "$GOOGLE_SERVICES_CONTENT" > app/google-services.json
+          VERSION_NAME=$(grep "versionName =" app/build.gradle.kts | head -n 1 | awk -F '"' '{print $2}')
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          IS_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
+          IS_MANUAL_RELEASE="${{ github.event.inputs.create_release == 'true' }}"
+          IS_NIGHTLY="${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}"
+          if [ "$IS_TAG" = "true" ]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_MANUAL_RELEASE" = "true" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            if [ -z "$TAG" ]; then TAG="v$VERSION_NAME"; fi
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_NIGHTLY" = "true" ]; then
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "is_nightly=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=nightly" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify Kotlin Compilation
+        run: ./gradlew :app:compileUniversalFossDebugKotlin --no-daemon
+
+  universal:
+    name: Build Universal APK
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-gms-universal-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-gms-universal-
+            ${{ runner.os }}-gradle-
+
+      - name: Create local.properties
+        run: echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+
+      - name: Increase Memory for CI
+        run: sed -i 's/-Xmx3g/-Xmx6g/g' gradle.properties
+
+      - name: Create Debug Keystore
+        run: |
+          for DIR in "$HOME/.android" "$HOME/.config/.android"; do
+            mkdir -p "$DIR"
+            if [ ! -f "$DIR/debug.keystore" ]; then
+              keytool -genkeypair \
+                -keystore "$DIR/debug.keystore" \
+                -storepass android \
+                -keypass android \
+                -alias androiddebugkey \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          done
+
+      - name: Create google-services.json
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        env:
+          HAS_GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES_JSON != '' }}
+          GOOGLE_SERVICES_CONTENT: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: printf "%s" "$GOOGLE_SERVICES_CONTENT" > app/google-services.json
 
       - name: Set up Signing Keystore
         if: env.HAS_KEYSTORE == 'true'
@@ -90,21 +190,7 @@ jobs:
           mkdir -p app/keystore
           echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > app/keystore/release.keystore
 
-      - name: Determine build type
-        id: build_type
-        run: |
-          IS_TAG="${{ startsWith(github.ref, 'refs/tags/v') }}"
-          IS_MANUAL_RELEASE="${{ github.event.inputs.create_release == 'true' }}"
-          IS_NIGHTLY="${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}"
-          if [ "$IS_TAG" = "true" ] || [ "$IS_MANUAL_RELEASE" = "true" ] || [ "$IS_NIGHTLY" = "true" ]; then
-            echo "build_variant=Release" >> "$GITHUB_OUTPUT"
-            echo "is_release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_variant=Release" >> "$GITHUB_OUTPUT"
-            echo "is_release=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build APKs
+      - name: Build Universal APK
         env:
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
@@ -113,109 +199,175 @@ jobs:
           LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
           GH_CLIENT_ID: ${{ secrets.GH_CLIENT_ID }}
           GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
-        run: |
-          if [ "${{ steps.build_type.outputs.is_release }}" == "true" ]; then
-            ./gradlew assembleUniversalGmsRelease assembleArm64GmsRelease assembleArmeabiGmsRelease assembleX86_64GmsRelease --no-daemon
-          else
-            ./gradlew assembleUniversalGmsRelease --no-daemon
-          fi
+        run: ./gradlew assembleUniversalGmsRelease --no-daemon
 
-      - name: Rename and Organize APKs
+      - name: Package Universal APK
         run: |
-          VERSION_NAME=$(grep "versionName =" app/build.gradle.kts | head -n 1 | awk -F '"' '{print $2}')
-          echo "App Version: $VERSION_NAME"
-          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
-          mkdir -p app/build/outputs/apk/release-artifacts
-
-          # Universal APK — named Gaan.apk
+          mkdir -p release-artifacts
           find app/build/outputs/apk/universalGms -name "*.apk" 2>/dev/null | while read -r apk_path; do
-              cp "$apk_path" "app/build/outputs/apk/release-artifacts/Gaan.apk"
-              echo "Copied $apk_path -> release-artifacts/Gaan.apk"
+            cp "$apk_path" "release-artifacts/Gaan.apk"
           done
+          test -s "release-artifacts/Gaan.apk"
 
-          # Per-architecture APKs (only present for release builds)
-          for arch_dir in arm64Gms armeabiGms x86_64Gms; do
-              find "app/build/outputs/apk/${arch_dir}" -name "*.apk" 2>/dev/null | while read -r apk_path; do
-                  arch_name=$(echo "$arch_dir" | sed 's/Gms$//')
-                  target_name="Gaan-${arch_name}.apk"
-                  cp "$apk_path" "app/build/outputs/apk/release-artifacts/$target_name"
-                  echo "Copied $apk_path -> release-artifacts/$target_name"
-              done
-          done
-
-          # Create a ZIP containing all architecture-specific APKs
-          cd app/build/outputs/apk/release-artifacts
-          for apk in Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk; do
-              if [ ! -s "$apk" ]; then
-                  echo "::error::Expected APK missing: $apk"
-                  exit 1
-              fi
-          done
-          zip -q -j Gaan.zip Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk
-          cd ../../../../../
-
-      - name: Upload APK Artifact
+      - name: Upload Universal APK
         uses: actions/upload-artifact@v4
         with:
-          name: Gaan-Universal
-          path: |
-            app/build/outputs/apk/release-artifacts/*.apk
-            app/build/outputs/apk/release-artifacts/*.zip
+          name: gaan-universal-apk
+          path: release-artifacts/Gaan.apk
+          if-no-files-found: error
 
-      - name: Parse Release Info
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+  split_apks:
+    name: Build Split-ABI APKs
+    needs: verify
+    if: needs.verify.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-gms-universal-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-gms-universal-
+            ${{ runner.os }}-gradle-
+
+      - name: Create local.properties
+        run: echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+
+      - name: Increase Memory for CI
+        run: sed -i 's/-Xmx3g/-Xmx6g/g' gradle.properties
+
+      - name: Create Debug Keystore
+        run: |
+          for DIR in "$HOME/.android" "$HOME/.config/.android"; do
+            mkdir -p "$DIR"
+            if [ ! -f "$DIR/debug.keystore" ]; then
+              keytool -genkeypair \
+                -keystore "$DIR/debug.keystore" \
+                -storepass android \
+                -keypass android \
+                -alias androiddebugkey \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          done
+
+      - name: Create google-services.json
+        if: env.HAS_GOOGLE_SERVICES == 'true'
+        env:
+          HAS_GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES_JSON != '' }}
+          GOOGLE_SERVICES_CONTENT: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: printf "%s" "$GOOGLE_SERVICES_CONTENT" > app/google-services.json
+
+      - name: Set up Signing Keystore
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p app/keystore
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > app/keystore/release.keystore
+
+      - name: Build Split-ABI APKs
+        env:
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+          GH_CLIENT_ID: ${{ secrets.GH_CLIENT_ID }}
+          GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
+        run: ./gradlew assembleArm64GmsRelease assembleArmeabiGmsRelease assembleX86_64GmsRelease --no-daemon
+
+      - name: Package Split-ABI APKs
+        run: |
+          mkdir -p release-artifacts
+          for arch_dir in arm64Gms armeabiGms x86_64Gms; do
+            arch_name=$(echo "$arch_dir" | sed 's/Gms$//')
+            find "app/build/outputs/apk/${arch_dir}" -name "*.apk" 2>/dev/null | while read -r apk_path; do
+              cp "$apk_path" "release-artifacts/Gaan-${arch_name}.apk"
+            done
+          done
+          for apk in Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk; do
+            test -s "release-artifacts/$apk"
+          done
+
+      - name: Upload Split-ABI APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: gaan-split-apks
+          path: release-artifacts/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, universal, split_apks]
+    if: >-
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.universal.result == 'success' &&
+      (needs.split_apks.result == 'success' || needs.split_apks.result == 'skipped') &&
+      needs.verify.outputs.is_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Download APK Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create Combined APK ZIP
+        run: |
+          cd release-artifacts
+          for apk in Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk; do
+            test -s "$apk"
+          done
+          zip -q -j Gaan.zip Gaan.apk Gaan-arm64.apk Gaan-armeabi.apk Gaan-x86_64.apk
+          ls -lh
+
+      - name: Prepare Release Metadata
         run: |
           TITLE=$(head -n 1 RELEASE_INFO.md | sed 's/^# //')
           echo "RELEASE_TITLE=$TITLE" >> "$GITHUB_ENV"
-          
-          if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "false" && "${{ github.event.inputs.create_release }}" != "true" ]]; then
+          if [ "${{ needs.verify.outputs.is_nightly }}" = "true" ]; then
             echo "### Recent Changes" > release-body.md
             git log -3 --pretty=format:"- %s" >> release-body.md
           else
             tail -n +3 RELEASE_INFO.md > release-body.md
           fi
 
-      - name: Determine Release Tag
-        id: release_tag
-        run: |
-          if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "true" ]]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event.inputs.create_release }}" == "true" ]]; then
-            TAG="${{ github.event.inputs.release_tag }}"
-            if [ -z "$TAG" ]; then
-              TAG="v$VERSION_NAME"
-            fi
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
-            # Create the tag if it doesn't exist
-            git tag "$TAG" || true
-            git push origin "$TAG" || true
-          else
-            echo "tag=nightly" >> "$GITHUB_OUTPUT"
-            echo "is_nightly=true" >> "$GITHUB_OUTPUT"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -f nightly
-            git push -f origin nightly
-          fi
-
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release_tag.outputs.tag }}
-          name: ${{ steps.release_tag.outputs.is_nightly == 'true' && 'Nightly Build' || env.RELEASE_TITLE }}
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          name: ${{ needs.verify.outputs.is_nightly == 'true' && 'Nightly Build' || env.RELEASE_TITLE }}
           body_path: release-body.md
-          prerelease: ${{ steps.release_tag.outputs.is_nightly == 'true' }}
-          make_latest: ${{ steps.release_tag.outputs.is_nightly != 'true' }}
+          prerelease: ${{ needs.verify.outputs.is_nightly == 'true' }}
+          make_latest: ${{ needs.verify.outputs.is_nightly != 'true' }}
           files: |
-            app/build/outputs/apk/release-artifacts/*.apk
-            app/build/outputs/apk/release-artifacts/*.zip
+            release-artifacts/*.apk
+            release-artifacts/*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Send Telegram Notification
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && secrets.TELEGRAM_BOT_TOKEN != ''
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS || secrets.TELEGRAM_CHAT_ID }}
@@ -226,96 +378,26 @@ jobs:
           if [ ${#SAFE_BODY} -gt 3000 ]; then
             SAFE_BODY="${SAFE_BODY:0:3000}..."$'\n\n'"[Changelog truncated due to length. See GitHub Release for full details.]"
           fi
-
           printf -v MESSAGE "🆕 <b>New Release: %s</b>\n\n📋 <b>Changelog:</b>\n<blockquote>%s</blockquote>\n\n⚠️ <b>Note:</b>\n<i>If you encounter an 'App not installed' error during installation, please uninstall the previous version before installing this update.</i>" "${RELEASE_TITLE}" "${SAFE_BODY}"
-
-          # Split by comma and loop over each chat ID
           IFS=',' read -ra CHAT_ARRAY <<< "$TELEGRAM_CHAT_IDS"
           for chat_id in "${CHAT_ARRAY[@]}"; do
-            chat_id=$(echo "$chat_id" | xargs) # trim whitespace
+            chat_id=$(echo "$chat_id" | xargs)
             if [ -z "$chat_id" ]; then continue; fi
-            
-            jq -n \
-              --arg chat_id "$chat_id" \
-              --arg text "$MESSAGE" \
-              --arg parse_mode "HTML" \
-              '{
-                chat_id: $chat_id,
-                text: $text,
-                parse_mode: $parse_mode,
-                disable_web_page_preview: true
-              }' > telegram-payload.json
-
-            echo "Sending to Chat ID: $chat_id"
+            jq -n --arg chat_id "$chat_id" --arg text "$MESSAGE" --arg parse_mode "HTML" \
+              '{ chat_id: $chat_id, text: $text, parse_mode: $parse_mode, disable_web_page_preview: true }' > telegram-payload.json
             curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
               -H "Content-Type: application/json" \
               -d @telegram-payload.json
           done
 
       - name: Send Discord Release Notification
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && (secrets.DISCORD_RELEASE_WEBHOOK != '' || secrets.DISCORD_WEBHOOK != '')
         env:
           DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK || secrets.DISCORD_WEBHOOK }}
           RELEASE_TITLE: ${{ env.RELEASE_TITLE }}
         run: |
           BODY=$(cat release-body.md)
           PING_TEXT="@everyone New Release Available - **$RELEASE_TITLE**"
-
-          jq -n \
-            --arg ping "$PING_TEXT" \
-            --arg desc "$BODY" \
-            '{
-              content: $ping,
-              embeds: [{
-                title: "Release Changelog",
-                description: $desc,
-                color: 16738660,
-                footer: { text: "Gaan Automation System" }
-              }]
-            }' > discord-release-payload.json
-
-          if [ -n "$DISCORD_RELEASE_WEBHOOK" ]; then
-            curl -H "Content-Type: application/json" -d @discord-release-payload.json "$DISCORD_RELEASE_WEBHOOK"
-          else
-            echo "DISCORD_RELEASE_WEBHOOK is not set, skipping notification."
-          fi
-
-      - name: Send Discord Notification
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !startsWith(github.ref, 'refs/tags/') && github.event.inputs.create_release != 'true'
-        env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          RELEASE_TITLE: ${{ env.RELEASE_TITLE }}
-        run: |
-          BODY=$(cat release-body.md)
-          VERSION_NAME=$(grep "versionName =" app/build.gradle.kts | head -n 1 | awk -F '"' '{print $2}')
-          TARGET_TITLE="New Beta Build - v$VERSION_NAME"
-          DOWNLOAD_LINK="https://github.com/${{ github.repository }}/releases/download/nightly/Gaan.apk"
-          LINK_LABEL="Click here to download Latest APK"
-          PING_TEXT="<@&1498758915536584714> New Build Available"
-          WARNING_TEXT="Note: If you're getting an update notification, there's no need to update since you're already using the latest version. Simply disable Automatic Update Check and Update Notifications in the update settings."
-
-          jq -n \
-            --arg ping "$PING_TEXT" \
-            --arg warn "$WARNING_TEXT" \
-            --arg title "$TARGET_TITLE" \
-            --arg desc "$BODY" \
-            --arg link "$DOWNLOAD_LINK" \
-            --arg label "$LINK_LABEL" \
-            '{
-              content: $ping,
-              embeds: [{
-                title: $title,
-                description: ($desc + "\n\n" + $warn),
-                color: 7303122,
-                fields: [
-                  { name: "Download APK", value: ("[" + $label + "](" + $link + ")"), inline: false }
-                ],
-                footer: { text: "Gaan Automation System" }
-              }]
-            }' > discord-payload.json
-
-          if [ -n "$DISCORD_WEBHOOK" ]; then
-            curl -H "Content-Type: application/json" -d @discord-payload.json "$DISCORD_WEBHOOK"
-          else
-            echo "DISCORD_WEBHOOK is not set, skipping notification."
-          fi
+          jq -n --arg ping "$PING_TEXT" --arg desc "$BODY" \
+            '{ content: $ping, embeds: [{ title: "Release Changelog", description: $desc, color: 16738660, footer: { text: "Gaan Automation System" } }] }' > discord-release-payload.json
+          curl -H "Content-Type: application/json" -d @discord-release-payload.json "$DISCORD_RELEASE_WEBHOOK"
